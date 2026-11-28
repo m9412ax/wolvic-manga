@@ -4,15 +4,23 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <android/log.h>
+#include <sys/system_properties.h>
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -31,6 +39,7 @@ struct Api {
     void* handle;
     VipsSource* (*sourceNew)(int);
     VipsImage* (*imageNew)(VipsSource*, const char*, ...);
+    VipsImage* (*imageNewFromMemory)(const void*, std::size_t, int, int, int, VipsBandFormat);
     int (*width)(const VipsImage*);
     int (*height)(const VipsImage*);
     int (*bands)(const VipsImage*);
@@ -68,6 +77,7 @@ struct Api {
         // Java loads imagedecoder2 first for JNI_OnLoad; keep its handle resident.
         load(sourceNew, "vips_source_new_from_descriptor");
         load(imageNew, "vips_image_new_from_source");
+        load(imageNewFromMemory, "vips_image_new_from_memory");
         load(width, "vips_image_get_width");
         load(height, "vips_image_get_height");
         load(bands, "vips_image_get_bands");
@@ -267,6 +277,264 @@ jobject copyBitmap(JNIEnv* env, void* pixels, uint64_t bytes, int w, int h, bool
     return bitmap;
 }
 
+// -------------------------------------------------------- libheif direct
+//
+// libvips never touches the decoder thread count and libheif's default is a
+// single thread, so a 18 MP AVIF page costs ~4 s here. The imagedecoder
+// library exports the whole libheif API, so AVIF is decoded directly with as
+// many threads as the device has and libvips is left with the cheap part:
+// filter the finished pixels down to what the panel can show.
+
+struct HeifError {
+    int code;
+    int subcode;
+    const char* message;
+};
+
+using HeifContext = void;
+using HeifImageHandle = void;
+using HeifImage = void;
+
+enum {
+    kHeifColorspaceRgb = 1,
+    kHeifChromaInterleavedRgb = 10,
+    kHeifChannelInterleaved = 10
+};
+
+struct HeifApi {
+    void* handle = nullptr;
+    HeifContext* (*contextAlloc)() = nullptr;
+    void (*contextFree)(HeifContext*) = nullptr;
+    HeifError (*readFile)(HeifContext*, const char*, const void*) = nullptr;
+    void (*setThreads)(HeifContext*, int) = nullptr;
+    HeifError (*primaryHandle)(const HeifContext*, HeifImageHandle**) = nullptr;
+    void (*handleRelease)(const HeifImageHandle*) = nullptr;
+    int (*handleWidth)(const HeifImageHandle*) = nullptr;
+    int (*handleHeight)(const HeifImageHandle*) = nullptr;
+    int (*handleAlpha)(const HeifImageHandle*) = nullptr;
+    HeifError (*decodeImage)(const HeifImageHandle*, HeifImage**, int, int, const void*) = nullptr;
+    int (*imageWidth)(const HeifImage*) = nullptr;
+    int (*imageHeight)(const HeifImage*) = nullptr;
+    const uint8_t* (*plane)(const HeifImage*, int, int*) = nullptr;
+    void (*imageRelease)(HeifImage*) = nullptr;
+    bool ready = false;
+
+    template<typename T>
+    bool grab(T& function, const char* name) {
+        function = reinterpret_cast<T>(dlsym(handle, name));
+        return function != nullptr;
+    }
+
+    HeifApi() {
+        handle = dlopen("libimagedecoder2.so", RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            return;
+        }
+        if (!grab(contextAlloc, "heif_context_alloc")
+            || !grab(contextFree, "heif_context_free")
+            || !grab(readFile, "heif_context_read_from_file")
+            || !grab(setThreads, "heif_context_set_max_decoding_threads")
+            || !grab(primaryHandle, "heif_context_get_primary_image_handle")
+            || !grab(handleRelease, "heif_image_handle_release")
+            || !grab(handleWidth, "heif_image_handle_get_width")
+            || !grab(handleHeight, "heif_image_handle_get_height")
+            || !grab(handleAlpha, "heif_image_handle_has_alpha_channel")
+            || !grab(decodeImage, "heif_decode_image")
+            || !grab(imageWidth, "heif_image_get_width")
+            || !grab(imageHeight, "heif_image_get_height")
+            || !grab(plane, "heif_image_get_plane_readonly")
+            || !grab(imageRelease, "heif_image_release")) {
+            __android_log_print(ANDROID_LOG_WARN, "MangaImageDecoder",
+                                "libheif symbols missing, keeping libvips");
+            return;
+        }
+        ready = true;
+    }
+};
+
+HeifApi& heifApi() {
+    static HeifApi instance;
+    return instance;
+}
+
+struct HeifContextRef {
+    HeifContext* value = nullptr;
+    ~HeifContextRef() { if (value) heifApi().contextFree(value); }
+};
+
+struct HeifHandleRef {
+    HeifImageHandle* value = nullptr;
+    ~HeifHandleRef() { if (value) heifApi().handleRelease(value); }
+};
+
+struct HeifImageRef {
+    HeifImage* value = nullptr;
+    ~HeifImageRef() { if (value) heifApi().imageRelease(value); }
+};
+
+int heifThreads() {
+    static const int threads = [] {
+        char value[PROP_VALUE_MAX] = {0};
+        int count = __system_property_get("debug.manga.heif_threads", value) > 0
+                ? std::atoi(value) : 0;
+        if (count <= 0) {
+            count = static_cast<int>(std::thread::hardware_concurrency());
+        }
+        return std::max(1, std::min(8, count));
+    }();
+    return threads;
+}
+
+bool heifDirectEnabled() {
+    static const bool enabled = [] {
+        char value[PROP_VALUE_MAX] = {0};
+        return __system_property_get("debug.manga.heif_direct", value) <= 0
+                || value[0] != '0';
+    }();
+    return enabled;
+}
+
+jobject decodeHeifDirect(JNIEnv* env, jstring path, jint sample, jlong byteBudget,
+                         jintArray sourceSize) {
+    require(sample >= 1 && byteBudget >= 4, "Invalid sample or byte budget");
+    require(sourceSize != nullptr, "sourceSize is null");
+    require(env->GetArrayLength(sourceSize) >= 2, "sourceSize must contain at least two elements");
+    checkJava(env);
+
+    HeifApi& h = heifApi();
+    Api& a = api();
+
+    HeifContextRef context;
+    context.value = h.contextAlloc();
+    require(context.value != nullptr, "heif: cannot allocate a context");
+
+    const std::string file = filePath(env, path);
+    HeifError error = h.readFile(context.value, file.c_str(), nullptr);
+    if (error.code) {
+        throw std::runtime_error(error.message && *error.message
+                ? error.message : "heif: cannot read file");
+    }
+    h.setThreads(context.value, heifThreads());
+
+    HeifHandleRef handle;
+    error = h.primaryHandle(context.value, &handle.value);
+    require(!error.code && handle.value != nullptr, "heif: no primary image");
+
+    const int sourceW = h.handleWidth(handle.value);
+    const int sourceH = h.handleHeight(handle.value);
+    require(sourceW > 0 && sourceH > 0
+                && uint64_t(sourceW) * uint64_t(sourceH) <= (uint64_t(1) << 28),
+            "Image exceeds source pixel limit");
+    const jint dimensions[] = {sourceW, sourceH};
+    env->SetIntArrayRegion(sourceSize, 0, 2, dimensions);
+    checkJava(env);
+
+    // Alpha pages keep using libvips: they need premultiplication and are rare
+    // enough that a second code path for them is not worth it.
+    if (h.handleAlpha(handle.value) != 0) {
+        return nullptr;
+    }
+
+    HeifImageRef image;
+    error = h.decodeImage(handle.value, &image.value, kHeifColorspaceRgb,
+                          kHeifChromaInterleavedRgb, nullptr);
+    if (error.code || image.value == nullptr) {
+        throw std::runtime_error(error.message && *error.message
+                ? error.message : "heif: cannot decode image");
+    }
+
+    const int width = h.imageWidth(image.value);
+    const int height = h.imageHeight(image.value);
+    int stride = 0;
+    const uint8_t* pixels = h.plane(image.value, kHeifChannelInterleaved, &stride);
+    require(width > 0 && height > 0 && pixels != nullptr && stride >= width * 3,
+            "heif: interleaved RGB plane is missing");
+
+    // libheif is free to pad rows; libvips wants the bands packed.
+    std::vector<uint8_t> packed;
+    const void* source = pixels;
+    const std::size_t rowBytes = static_cast<std::size_t>(width) * 3;
+    if (stride != static_cast<int>(rowBytes)) {
+        packed.resize(rowBytes * static_cast<std::size_t>(height));
+        for (int y = 0; y < height; y++) {
+            std::memcpy(packed.data() + static_cast<std::size_t>(y) * rowBytes,
+                        pixels + static_cast<std::size_t>(y) * stride, rowBytes);
+        }
+        source = packed.data();
+    }
+
+    const uint64_t budget = static_cast<uint64_t>(byteBudget);
+    uint64_t scale = 1;
+    while (scale < static_cast<uint64_t>(sample)) {
+        scale *= 2;
+    }
+    uint64_t targetW = 0;
+    uint64_t targetH = 0;
+    do {
+        targetW = std::max(uint64_t(1), uint64_t(width) / scale);
+        targetH = std::max(uint64_t(1), uint64_t(height) / scale);
+        if (targetW <= 16384 && targetH <= 16384 && targetW * targetH * 4 <= budget) {
+            break;
+        }
+        scale *= 2;
+    } while (true);
+
+    Object<VipsImage> memory(a);
+    memory.value = a.imageNewFromMemory(source, rowBytes * static_cast<std::size_t>(height),
+                                        width, height, 3, VIPS_FORMAT_UCHAR);
+    checkVips(a, memory.value ? 0 : -1);
+
+    // No colourspace() here: libheif already applied the NCLX matrix, and the
+    // memory image has no interpretation to convert from.
+    Object<VipsImage> thumbnail(a), bytesImage(a), rgba(a);
+    checkVips(a, a.thumbnail(memory.value, &thumbnail.value, static_cast<int>(targetW),
+                             "height", static_cast<int>(targetH),
+                             "size", VIPS_SIZE_DOWN, "no_rotate", 1, nullptr));
+    checkVips(a, a.cast(thumbnail.value, &bytesImage.value, VIPS_FORMAT_UCHAR, nullptr));
+    double opaque = 255.0;
+    checkVips(a, a.bandjoinConst(bytesImage.value, &rgba.value, &opaque, 1, nullptr));
+    require(a.bands(rgba.value) == 4, "Unexpected sRGB channel count");
+
+    const uint64_t expectedBytes = outputBytes(a, rgba.value, budget);
+    std::size_t size = 0;
+    errno = 0;
+    std::unique_ptr<void, void (*)(void*)> rendered(a.writeMemory(rgba.value, &size), a.freeMemory);
+    if (!rendered) {
+        if (errno == ENOMEM) {
+            throw std::bad_alloc();
+        }
+        checkVips(a, -1);
+    }
+    require(size == expectedBytes && size <= budget, "Unexpected rendered byte count");
+    return copyBitmap(env, rendered.get(), size, a.width(rgba.value), a.height(rgba.value), false);
+}
+
+jobject tryDecodeHeifDirect(JNIEnv* env, jstring path, jint sample, jlong byteBudget,
+                            jintArray sourceSize) noexcept {
+    if (!heifDirectEnabled() || !heifApi().ready) {
+        return nullptr;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    try {
+        jobject bitmap = decodeHeifDirect(env, path, sample, byteBudget, sourceSize);
+        if (bitmap) {
+            const long long elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started).count();
+            __android_log_print(ANDROID_LOG_INFO, "MangaImageDecoder",
+                                "heif direct %d threads %lld ms", heifThreads(), elapsed);
+        }
+        return bitmap;
+    } catch (const PendingJavaException&) {
+        return nullptr;
+    } catch (const std::exception& error) {
+        __android_log_print(ANDROID_LOG_WARN, "MangaImageDecoder",
+                            "heif direct unavailable: %s", error.what());
+        return nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 jobject decode(JNIEnv* env, jstring path, jint sample, jlong byteBudget, jintArray sourceSize) {
     require(sample >= 1 && byteBudget >= 4, "Invalid sample or byte budget");
     require(sourceSize != nullptr, "sourceSize is null");
@@ -365,6 +633,9 @@ extern "C" JNIEXPORT jobject JNICALL
 Java_com_igalia_wolvic_manga_MangaImageDecoder_nativeDecodeSdr(
         JNIEnv* env, jclass, jstring path, jint sample, jlong byteBudget, jintArray sourceSize) {
     try {
+        if (jobject direct = tryDecodeHeifDirect(env, path, sample, byteBudget, sourceSize)) {
+            return direct;
+        }
         return decode(env, path, sample, byteBudget, sourceSize);
     } catch (const PendingJavaException&) {
     } catch (const std::bad_alloc&) {

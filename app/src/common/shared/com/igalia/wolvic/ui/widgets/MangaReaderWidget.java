@@ -339,6 +339,8 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
                 return thread;
             });
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+    /** Posted 900 ms after a page change to start decoding the neighbours. */
+    private Runnable mNeighbourPreload;
     private final Runnable mAutoTick = this::onAutoTick;
     private final Runnable mHideHint = () -> {
         if (mHint != null) {
@@ -2426,15 +2428,34 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
                 && !mWindowKeys.contains(((PageLoad) task).key));
         mPreloadExecutor.getQueue().removeIf(task -> task instanceof PageLoad
                 && !mWindowKeys.contains(((PageLoad) task).key));
-        // Nearest first so the page the user will turn to next is ready.
+        // The page the user is waiting for owns the decoder first; neighbours
+        // follow a beat later. Submitting them together made a neighbour grab
+        // the AVIF slot before the current page, which then queued behind a
+        // whole multi-second decode - the "opening a book takes forever" case.
+        List<PageLoad> neighbours = new ArrayList<>();
         for (PageLoad load : ordered) {
-            if (!load.started) {
-                if (load.index == mIndex) {
-                    mExecutor.execute(load);
-                } else {
-                    mPreloadExecutor.execute(load);
-                }
+            if (load.started) {
+                continue;
             }
+            if (load.index == mIndex) {
+                mExecutor.execute(load);
+            } else {
+                neighbours.add(load);
+            }
+        }
+        if (!neighbours.isEmpty()) {
+            final List<PageLoad> deferred = neighbours;
+            if (mNeighbourPreload != null) {
+                mMainHandler.removeCallbacks(mNeighbourPreload);
+            }
+            mNeighbourPreload = () -> {
+                for (PageLoad load : deferred) {
+                    if (!load.started) {
+                        mPreloadExecutor.execute(load);
+                    }
+                }
+            };
+            mMainHandler.postDelayed(mNeighbourPreload, 900L);
         }
         Log.i(TAG, "preload window index=" + mIndex + " radius=" + preloadRadius()
                 + " cached=" + mCache.snapshot().size() + " pending=" + mPendingPages.size());

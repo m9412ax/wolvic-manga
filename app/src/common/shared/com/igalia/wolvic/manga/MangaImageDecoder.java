@@ -16,7 +16,12 @@ public final class MangaImageDecoder {
 
     private static final android.util.LruCache<String, int[]> DIMENSIONS =
             new android.util.LruCache<>(256);
-    private static final Object AVIF_LOCK = new Object();
+    /** Native AVIF decodes that may run at once. A page is a single frame, so
+     *  libheif's own threads only help with tiles; the real win on a device
+     *  with 8 cores is decoding independent pages side by side. Two is the
+     *  point where a 18 MP page still fits comfortably next to another. */
+    private static final java.util.concurrent.Semaphore AVIF_SLOTS =
+            new java.util.concurrent.Semaphore(2, true);
     private static final java.util.concurrent.atomic.AtomicInteger sForegroundAvifWaiters =
             new java.util.concurrent.atomic.AtomicInteger();
     private static final ThreadLocal<Boolean> AVIF_PRIORITY =
@@ -225,14 +230,21 @@ public final class MangaImageDecoder {
             sForegroundAvifWaiters.incrementAndGet();
         }
         try {
-            synchronized (AVIF_LOCK) {
-                // A preload starting while the user waits for a page would add
-                // its whole multi-second decode to the black-screen time.
-                // Yield; the preload window retries on its next pass.
-                if (!priority && sForegroundAvifWaiters.get() > 0) {
+            if (priority) {
+                AVIF_SLOTS.acquireUninterruptibly();
+            } else {
+                // A preload never queues: waiting behind another page would
+                // add its whole multi-second decode to the window, and standing
+                // in front of the page the user asked for is worse. Try once
+                // and let the preload window retry on its next pass.
+                if (sForegroundAvifWaiters.get() > 0 || !AVIF_SLOTS.tryAcquire()) {
                     return null;
                 }
+            }
+            try {
                 return decodeAvifLocked(file, sample, byteBudget);
+            } finally {
+                AVIF_SLOTS.release();
             }
         } finally {
             if (priority) {
