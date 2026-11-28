@@ -314,8 +314,9 @@ struct HeifApi {
     int (*handleHeight)(const HeifImageHandle*) = nullptr;
     int (*handleAlpha)(const HeifImageHandle*) = nullptr;
     HeifError (*decodeImage)(const HeifImageHandle*, HeifImage**, int, int, const void*) = nullptr;
-    int (*imageWidth)(const HeifImage*) = nullptr;
-    int (*imageHeight)(const HeifImage*) = nullptr;
+    // Both take the channel to describe; the interleaved plane has its own.
+    int (*imageWidth)(const HeifImage*, int) = nullptr;
+    int (*imageHeight)(const HeifImage*, int) = nullptr;
     const uint8_t* (*plane)(const HeifImage*, int, int*) = nullptr;
     void (*imageRelease)(HeifImage*) = nullptr;
     bool ready = false;
@@ -452,8 +453,8 @@ jobject decodeHeifDirect(JNIEnv* env, jstring path, jint sample, jlong byteBudge
             image.value = nullptr;
             continue;
         }
-        width = h.imageWidth(image.value);
-        height = h.imageHeight(image.value);
+        width = h.imageWidth(image.value, kHeifChannelInterleaved);
+        height = h.imageHeight(image.value, kHeifChannelInterleaved);
         stride = 0;
         const uint8_t* plane = h.plane(image.value, kHeifChannelInterleaved, &stride);
         if (width > 0 && height > 0 && plane != nullptr && stride >= width * bands) {
