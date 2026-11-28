@@ -8,7 +8,7 @@ project(wolvic)
 set(CMAKE_CXX_STANDARD 17)
 
 add_library(manga-decoder SHARED src/main/cpp/MangaImageDecoder.cpp)
-target_link_libraries(manga-decoder PRIVATE dl)
+target_link_libraries(manga-decoder PRIVATE dl log)
 target_link_options(manga-decoder PRIVATE "-Wl,-z,max-page-size=16384")
 
 # Creates and names a library, sets it as either STATIC
