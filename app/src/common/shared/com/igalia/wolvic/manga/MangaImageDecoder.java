@@ -175,20 +175,20 @@ public final class MangaImageDecoder {
             }
             return false;
         }
-        synchronized (AVIF_LOCK) {
-            try {
-                NativeLibraries.load();
-                int[] dimensions = nativeReadBounds(file.getAbsolutePath());
-                out.outWidth = dimensions[0];
-                out.outHeight = dimensions[1];
-                DIMENSIONS.put(fileKey(file), dimensions);
-                return true;
-            } catch (Throwable t) {
-                android.util.Log.w("MangaImageDecoder", "avif bounds failed", t);
-                out.outWidth = -1;
-                out.outHeight = -1;
-                return false;
-            }
+        // Header only: this must not take a decode slot, or a probe would sit
+        // behind a multi-second page.
+        try {
+            NativeLibraries.load();
+            int[] dimensions = nativeReadBounds(file.getAbsolutePath());
+            out.outWidth = dimensions[0];
+            out.outHeight = dimensions[1];
+            DIMENSIONS.put(fileKey(file), dimensions);
+            return true;
+        } catch (Throwable t) {
+            android.util.Log.w("MangaImageDecoder", "avif bounds failed", t);
+            out.outWidth = -1;
+            out.outHeight = -1;
+            return false;
         }
     }
 
