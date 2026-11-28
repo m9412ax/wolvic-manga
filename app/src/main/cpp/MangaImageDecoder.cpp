@@ -298,6 +298,7 @@ using HeifImage = void;
 enum {
     kHeifColorspaceRgb = 1,
     kHeifChromaInterleavedRgb = 10,
+    kHeifChromaInterleavedRgba = 11,
     kHeifChannelInterleaved = 10
 };
 
@@ -435,25 +436,51 @@ jobject decodeHeifDirect(JNIEnv* env, jstring path, jint sample, jlong byteBudge
         return nullptr;
     }
 
+    // libheif only builds an interleaved plane for the chroma it was asked
+    // for, and RGBA is the one it always supports; RGB is tried second.
     HeifImageRef image;
-    error = h.decodeImage(handle.value, &image.value, kHeifColorspaceRgb,
-                          kHeifChromaInterleavedRgb, nullptr);
-    if (error.code || image.value == nullptr) {
-        throw std::runtime_error(error.message && *error.message
-                ? error.message : "heif: cannot decode image");
-    }
-
-    const int width = h.imageWidth(image.value);
-    const int height = h.imageHeight(image.value);
+    const uint8_t* pixels = nullptr;
+    int channels = 0;
+    int width = 0;
+    int height = 0;
     int stride = 0;
-    const uint8_t* pixels = h.plane(image.value, kHeifChannelInterleaved, &stride);
-    require(width > 0 && height > 0 && pixels != nullptr && stride >= width * 3,
-            "heif: interleaved RGB plane is missing");
+    for (int attempt = 0; attempt < 2 && pixels == nullptr; attempt++) {
+        const int chroma = attempt == 0 ? kHeifChromaInterleavedRgba : kHeifChromaInterleavedRgb;
+        const int bands = attempt == 0 ? 4 : 3;
+        error = h.decodeImage(handle.value, &image.value, kHeifColorspaceRgb, chroma, nullptr);
+        if (error.code || image.value == nullptr) {
+            image.value = nullptr;
+            continue;
+        }
+        width = h.imageWidth(image.value);
+        height = h.imageHeight(image.value);
+        stride = 0;
+        const uint8_t* plane = h.plane(image.value, kHeifChannelInterleaved, &stride);
+        if (width > 0 && height > 0 && plane != nullptr && stride >= width * bands) {
+            pixels = plane;
+            channels = bands;
+            break;
+        }
+        // Say what the decoder actually produced, so a version bump that
+        // changes the layout does not fail silently.
+        for (int channel = 0; channel <= 10; channel++) {
+            int probe = 0;
+            const uint8_t* data = h.plane(image.value, channel, &probe);
+            if (data != nullptr) {
+                __android_log_print(ANDROID_LOG_WARN, "MangaImageDecoder",
+                                    "heif channel %d stride %d (wanted chroma %d)",
+                                    channel, probe, chroma);
+            }
+        }
+        h.imageRelease(image.value);
+        image.value = nullptr;
+    }
+    require(pixels != nullptr, "heif: no interleaved plane");
 
     // libheif is free to pad rows; libvips wants the bands packed.
     std::vector<uint8_t> packed;
     const void* source = pixels;
-    const std::size_t rowBytes = static_cast<std::size_t>(width) * 3;
+    const std::size_t rowBytes = static_cast<std::size_t>(width) * channels;
     if (stride != static_cast<int>(rowBytes)) {
         packed.resize(rowBytes * static_cast<std::size_t>(height));
         for (int y = 0; y < height; y++) {
@@ -481,7 +508,7 @@ jobject decodeHeifDirect(JNIEnv* env, jstring path, jint sample, jlong byteBudge
 
     Object<VipsImage> memory(a);
     memory.value = a.imageNewFromMemory(source, rowBytes * static_cast<std::size_t>(height),
-                                        width, height, 3, VIPS_FORMAT_UCHAR);
+                                        width, height, channels, VIPS_FORMAT_UCHAR);
     checkVips(a, memory.value ? 0 : -1);
 
     // No colourspace() here: libheif already applied the NCLX matrix, and the
@@ -491,14 +518,20 @@ jobject decodeHeifDirect(JNIEnv* env, jstring path, jint sample, jlong byteBudge
                              "height", static_cast<int>(targetH),
                              "size", VIPS_SIZE_DOWN, "no_rotate", 1, nullptr));
     checkVips(a, a.cast(thumbnail.value, &bytesImage.value, VIPS_FORMAT_UCHAR, nullptr));
-    double opaque = 255.0;
-    checkVips(a, a.bandjoinConst(bytesImage.value, &rgba.value, &opaque, 1, nullptr));
-    require(a.bands(rgba.value) == 4, "Unexpected sRGB channel count");
+    // handleAlpha() was false, so an RGBA plane carries 255 everywhere and the
+    // page stays opaque either way.
+    VipsImage* rgbaImage = bytesImage.value;
+    if (channels == 3) {
+        double opaque = 255.0;
+        checkVips(a, a.bandjoinConst(bytesImage.value, &rgba.value, &opaque, 1, nullptr));
+        rgbaImage = rgba.value;
+    }
+    require(a.bands(rgbaImage) == 4, "Unexpected sRGB channel count");
 
-    const uint64_t expectedBytes = outputBytes(a, rgba.value, budget);
+    const uint64_t expectedBytes = outputBytes(a, rgbaImage, budget);
     std::size_t size = 0;
     errno = 0;
-    std::unique_ptr<void, void (*)(void*)> rendered(a.writeMemory(rgba.value, &size), a.freeMemory);
+    std::unique_ptr<void, void (*)(void*)> rendered(a.writeMemory(rgbaImage, &size), a.freeMemory);
     if (!rendered) {
         if (errno == ENOMEM) {
             throw std::bad_alloc();
@@ -506,7 +539,7 @@ jobject decodeHeifDirect(JNIEnv* env, jstring path, jint sample, jlong byteBudge
         checkVips(a, -1);
     }
     require(size == expectedBytes && size <= budget, "Unexpected rendered byte count");
-    return copyBitmap(env, rendered.get(), size, a.width(rgba.value), a.height(rgba.value), false);
+    return copyBitmap(env, rendered.get(), size, a.width(rgbaImage), a.height(rgbaImage), false);
 }
 
 jobject tryDecodeHeifDirect(JNIEnv* env, jstring path, jint sample, jlong byteBudget,
