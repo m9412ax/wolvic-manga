@@ -52,6 +52,8 @@ public final class RemoteChapterLoader {
         long lastCurDone, lastCurTotal;
         /** Pages a late joiner needs first, in priority order. */
         final java.util.Set<Integer> urgent = new java.util.LinkedHashSet<>();
+        /** A jump inside this chapter asked for a new transfer origin. */
+        private int restart = -1;
         ActiveDownload(String key) { this.key = key; }
 
         synchronized void reanchor(int page) {
@@ -61,6 +63,20 @@ public final class RemoteChapterLoader {
             if (page > 0 && page < Integer.MAX_VALUE - 1) {
                 urgent.add(page);
             }
+        }
+
+        /** Redefines the origin of the whole transfer (progress-bar jump). */
+        synchronized void restartFrom(int page) {
+            if (page >= 0) {
+                restart = page;
+                urgent.clear();
+            }
+        }
+
+        synchronized int takeRestart() {
+            int p = restart;
+            restart = -1;
+            return p;
         }
 
         synchronized int takeUrgent() {
@@ -172,18 +188,12 @@ public final class RemoteChapterLoader {
                 MAIN.post(() -> active.progress(0, total, null, 0, 0));
 
                 // Download order: the page the user actually tapped first, then
-                // outward neighbours, then the rest. Previously it always began
-                // at page 0, so tapping image #99 meant waiting for 98 pages
-                // (~6 min of 4K downloads) before that image appeared.
+                // FORWARD to the end, and only afterwards the earlier pages.
+                // Reading always moves forward, so front-loading the already
+                // read past was pure waste ("从第 1 张开始下载").
                 java.util.List<Integer> order = new java.util.ArrayList<>(total);
                 int anchor = Math.max(0, Math.min(startPage, total - 1));
-                order.add(anchor);
-                for (int distance = 1; distance < total; distance++) {
-                    int lo = anchor - distance;
-                    int hi = anchor + distance;
-                    if (lo >= 0) order.add(lo);
-                    if (hi < total) order.add(hi);
-                }
+                order.addAll(forwardFirst(anchor, total));
 
                 boolean opened = false;
                 // A late joiner (tap on a specific file) can push its page to
@@ -199,6 +209,30 @@ public final class RemoteChapterLoader {
                 // time" and why a chapter opened at its "end" then jumped to
                 // page 1 on the next turn.
                 while (!order.isEmpty()) {
+                    int restartPage = active.takeRestart();
+                    if (restartPage >= 0 && restartPage < total) {
+                        // The reader jumped inside this chapter: stop feeding
+                        // the old position, keep only pages that are still
+                        // missing and continue from the new page.
+                        java.util.List<Integer> next = new java.util.ArrayList<>();
+                        for (int i = restartPage; i < total; i++) {
+                            if (!isValidCached(cachedFile(dir, i, pages.get(i).nameHint))) {
+                                next.add(i);
+                            }
+                        }
+                        for (int i = restartPage - 1; i >= 0; i--) {
+                            if (!isValidCached(cachedFile(dir, i, pages.get(i).nameHint))) {
+                                next.add(i);
+                            }
+                        }
+                        order.clear();
+                        order.addAll(next);
+                        if (order.isEmpty()) {
+                            break;
+                        }
+                        Log.i(TAG, "download re-anchored at page " + restartPage
+                                + " (" + order.size() + " left)");
+                    }
                     int urgentIdx = active.takeUrgent();
                     int idx;
                     if (urgentIdx >= 0 && urgentIdx < total && !urgentDone.contains(urgentIdx)
@@ -377,6 +411,18 @@ public final class RemoteChapterLoader {
     public static void prefetch(final RemoteManga manga,
                                 final RemoteManga.ChapterInfo chapter,
                                 final File dir, final int maxPages) {
+        prefetch(manga, chapter, dir, maxPages, 0);
+    }
+
+    /**
+     * Warms up [maxPages] pages of a chapter STARTING AT [startPage] and moving
+     * forward, skipping whatever is already on disk. The reader passes the page
+     * that chapter was left at, so a neighbour chapter is cached exactly where
+     * the user would resume instead of from page 1.
+     */
+    public static void prefetch(final RemoteManga manga,
+                                final RemoteManga.ChapterInfo chapter,
+                                final File dir, final int maxPages, final int startPage) {
         final String key = dir.getAbsolutePath();
         // Never prefetch a chapter that is actively downloading: two threads
         // writing the same page's .tmp is exactly what causes "下载为空".
@@ -396,20 +442,45 @@ public final class RemoteChapterLoader {
                 List<RemoteManga.PageInfo> pages = manga.listPages(chapter);
                 if (pages == null || pages.isEmpty()) return;
                 if (!dir.exists() && !dir.mkdirs()) return;
-                int n = Math.min(maxPages, pages.size());
+                int start = Math.max(0, Math.min(startPage, pages.size() - 1));
+                int n = Math.min(maxPages, pages.size() - start);
                 int got = 0;
-                for (int i = 0; i < n; i++) {
+                for (int i = start; i < start + n; i++) {
                     RemoteManga.PageInfo p = pages.get(i);
                     File out = cachedFile(dir, i, p.nameHint);
                     if (fetchOne(manga, p, out)) got++;
                 }
-                Log.i(TAG, "prefetch " + chapter.name + " " + got + "/" + n + " pages");
+                Log.i(TAG, "prefetch " + chapter.name + " from#" + start
+                        + " " + got + "/" + n + " pages");
             } catch (Throwable e) {
                 Log.w(TAG, "prefetch failed: " + e.getMessage());
             } finally {
                 PREFETCHING.remove(key);
             }
         }, "remote-prefetch").start();
+    }
+
+    /** Re-anchors a running chapter download (progress-bar jump). */
+    public static void restart(File dir, int page) {
+        ActiveDownload active = dir == null ? null : ACTIVE.get(dir.getAbsolutePath());
+        if (active == null) {
+            return;
+        }
+        active.restartFrom(page);
+        Log.i(TAG, "restart requested at page " + page + " for " + dir.getName());
+    }
+
+    /** [anchor] first, then everything after it, then the earlier pages. */
+    private static List<Integer> forwardFirst(int anchor, int total) {
+        List<Integer> out = new ArrayList<>(Math.max(0, total));
+        int a = Math.max(0, Math.min(anchor, Math.max(0, total - 1)));
+        for (int i = a; i < total; i++) {
+            out.add(i);
+        }
+        for (int i = a - 1; i >= 0; i--) {
+            out.add(i);
+        }
+        return out;
     }
 
     // ------------------------------------------------ disk budget (capacity)

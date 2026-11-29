@@ -4488,13 +4488,17 @@ public class MangaLibraryWidget extends UIWidget {
                 mSettings.bool(MangaSettings.SORT_VIDEO_FIRST),
                 mSettings.videoExtensions());
         java.util.Set<String> read = new java.util.HashSet<>();
-        for (int i = 0; i < media.size() && i <= chapter.page; i++) {
+        // A stored page past the end of the real listing is a broken mark (a PC
+        // history row whose "page" came from a date inside a file name): drop
+        // it instead of painting every image green.
+        int reached = MangaReadingState.sanePage(chapter.page, media.size());
+        for (int i = 0; i < media.size() && i <= reached; i++) {
             read.add(media.get(i).id);
         }
         // The page the reader stopped on: flag it so the jump button lands on
         // it even when the listing is sorted the other way round.
-        String currentId = chapter.page >= 0 && chapter.page < media.size()
-                ? media.get(chapter.page).id : null;
+        String currentId = reached >= 0 && reached < media.size()
+                ? media.get(reached).id : null;
         for (MangaFileBrowser.Entry entry : entries) {
             if (!entry.directory && entry.state == 0 && read.contains(entry.path)) {
                 entry.state = MangaReadingState.DONE;

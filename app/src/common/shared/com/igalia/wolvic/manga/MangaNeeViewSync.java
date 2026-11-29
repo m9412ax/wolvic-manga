@@ -156,12 +156,12 @@ public final class MangaNeeViewSync {
         return names;
     }
 
-    /** Page index and total of a named page in a chapter folder. */
+    /** Page index (-1 when the name is not in the folder) and page count. */
     private static int[] pageOf(MangaSettings settings, String vrChapterPath,
                                 String pageName) {
         List<String> names = pageNames(settings, vrChapterPath);
-        int index = pageName == null ? -1 : names.indexOf(pageName);
-        return new int[]{Math.max(0, index), names.size()};
+        int index = pageName == null || pageName.isEmpty() ? -1 : names.indexOf(pageName);
+        return new int[]{index, names.size()};
     }
 
     /** Chapter key of the canonical book id, reusing an existing local key. */
@@ -301,17 +301,23 @@ public final class MangaNeeViewSync {
             }
             int page = pageNumber(pageName);       // 1-based
             int total = totalPages(tail);
-            if (page < 0) {
+            if (page <= 0) {
                 continue;
             }
-            // Reader uses 0-based page indexes.
-            int pageIndex = Math.max(0, page - 1);
-            if (total < page) {
-                total = page;                       // never below the reached page
+            if (total > 0 && page > total) {
+                // The number in the file name is not a page number (a date, a
+                // resolution, an export counter): the folder's [NP] tag owns
+                // the real length. Importing it used to mark the whole chapter
+                // read and aim "继续阅读" at its last image.
+                Log.i(TAG, "skip bad page " + page + "/" + total + " for " + tail);
+                continue;
             }
+            // Reader uses 0-based page indexes. An UNVALIDATED page (folder
+            // without an [NP] tag) keeps its position but no page count, so it
+            // can never be mistaken for "finished".
             MangaReadingState.Chapter c = new MangaReadingState.Chapter(folder);
-            c.page = pageIndex;
-            c.total = total;
+            c.page = page - 1;
+            c.total = Math.max(0, total);
             c.ts = parseStamp(row.optString("LastAccessTime", ""));
             batch.add(c);
         }
@@ -416,13 +422,18 @@ public final class MangaNeeViewSync {
             return out;
         }
         String folderName = chapterId.substring(chapterId.lastIndexOf('/') + 1);
-        int pageNo = pageNumber(pageName);
-        int total = totalPages(folderName);
-        if (pageNo < 0) {
-            // No index in the file name: fall back to one SMB listing.
-            int[] info = pageOf(settings, chapterPath(chapterKey), pageName);
-            pageNo = info[0] + 1;
-            total = info[1];
+        // The page NAME is only trusted through the real folder listing: a
+        // number inside it (a date, an export counter) is not a page index.
+        int[] info = pageOf(settings, chapterPath(chapterKey), pageName);
+        int pageNo = info[0] >= 0 ? info[0] + 1 : -1;
+        int total = info[1];
+        if (pageNo <= 0) {
+            int guess = pageNumber(pageName);
+            int tag = totalPages(folderName);
+            if (guess > 0 && (tag <= 0 || guess <= tag)) {
+                pageNo = guess;
+                total = Math.max(0, tag);
+            }
         }
         if (pageNo <= 0) {
             return out;
@@ -437,7 +448,7 @@ public final class MangaNeeViewSync {
         out.source = bookId.contains("115:") ? "115" : "SMB";
         out.pageName = pageName;
         out.page = pageNo - 1;                       // reader is 0-based
-        out.total = total < pageNo ? pageNo : total;
+        out.total = Math.max(0, total);
         out.ts = ts > 0 ? ts : System.currentTimeMillis();
         return out;
     }
@@ -473,7 +484,10 @@ public final class MangaNeeViewSync {
             String id = canonical(pcPath);
             String key = chapterKey(context, settings, state, id);
             int[] pageInfo = pageOf(settings, chapterPath(key), pageName);
-            boolean changed = state.importChapter(key, pageInfo[0], pageInfo[1], ts);
+            // A missing name yields -1: keep the mark at "started", never at a
+            // negative index (which used to reopen the chapter at page 1).
+            int pageIdx = Math.max(0, pageInfo[0]);
+            boolean changed = state.importChapter(key, pageIdx, pageInfo[1], ts);
             if (changed) {
                 MangaSync.updateLegacyResume(context, settings, state,
                         java.util.Collections.singletonList(key));
@@ -485,7 +499,7 @@ public final class MangaNeeViewSync {
             record.source = bookId.contains("115:") ? "115" : "SMB";
             record.path = MangaSync.fromSyncId(context, settings, bookId);
             record.chapterKey = key;
-            record.page = pageInfo[0];
+            record.page = pageIdx;
             record.total = pageInfo[1];
             record.ts = ts;
             state.importRecord(record);

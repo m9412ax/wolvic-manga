@@ -803,8 +803,35 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         int saved = startIndex >= 0 ? startIndex
                 : (folder == null || !mSettings.bool(MangaSettings.PROGRESS_ENABLED)
                         ? 0 : progressPrefs().getInt(pageProgressKey(), 0));
-        Log.i(TAG, "setFolder pages=" + mPages.size() + " saved=" + saved);
-        showPage(Math.max(0, Math.min(saved, Math.max(0, mPages.size() - 1))));
+        final int count = mPages.size();
+        // A LOCAL index that cannot belong to this chapter (imported from a PC
+        // history row whose "page" came from a number inside a file name) must
+        // not be clamped to the end: clamping is exactly what reopened the
+        // chapter on its last image. Corrupt values start at the beginning.
+        // Remote chapters keep the value: it is a SERVER page number and only
+        // a few cache pages are on disk when the chapter opens.
+        if (mChapterProvider == null) {
+            int sane = MangaReadingState.sanePage(saved, count);
+            if (sane < 0) {
+                Log.w(TAG, "setFolder dropped corrupt progress " + saved
+                        + " for " + count + " pages");
+                sane = 0;
+            }
+            saved = sane;
+        }
+        Log.i(TAG, "setFolder pages=" + count + " saved=" + saved);
+        if (count == 0) {
+            // Nothing readable in this folder yet (an online chapter that has
+            // not landed, or an empty folder). mIndex MUST be reset: keeping
+            // the previous chapter's index is what saved its last page under
+            // the new chapter's key on exit, marking the whole chapter read.
+            mIndex = 0;
+            mPendingStripFrac = 0f;
+            mPageCounter.setText(counterText());
+            notifyTrayProgress();
+            return;
+        }
+        showPage(Math.max(0, Math.min(saved, count - 1)));
     }
 
     // ---------------------------------------------------- chapter playlist
@@ -1376,10 +1403,18 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
 
     public void chapterDelta(int delta) {
         chapterLoadingGuard();
-        advanceChapter(delta);
+        // Toolbar 上一章/下一章 is a deliberate jump: land where that chapter
+        // was left (the position NeeView would reopen on the PC), not on its
+        // first/last page. Sequential reading keeps the old behaviour below.
+        advanceChapter(delta, true);
     }
 
     private void advanceChapter(int delta) {
+        advanceChapter(delta, false);
+    }
+
+    /** [restore] = go back to the page that chapter was last read at. */
+    private void advanceChapter(int delta, boolean restore) {
         chapterLoadingGuard();
         if (mChapterDirs == null || mChapterLoading) {
             showHint(delta > 0 ? "已到最后一页" : "已到第一页");
@@ -1401,11 +1436,35 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             return;
         }
         saveChapterProgress();
+        int mark = restore ? chapterMarkPage(index) : -1;
         int page = delta > 0 ? 0 : Integer.MAX_VALUE;
         float frac = delta > 0 ? 0f : -1f;
-        Log.i(TAG, "advanceChapter " + mChapterIndex + " -> " + index);
+        if (mark >= 0) {
+            // Exact position: a remote chapter downloads from this page first.
+            page = mark;
+            frac = 0f;
+        }
+        Log.i(TAG, "advanceChapter " + mChapterIndex + " -> " + index
+                + " restore=" + restore + " page=" + page);
         loadChapter(index, page, frac, null);
         showHint("第 " + (index + 1) + " / " + mChapterDirs.size() + " 章");
+    }
+
+    /** Page a chapter was left at (VR mark, or a NeeView position imported as
+     *  one), -1 when it was never read. Remote marks are server page numbers. */
+    private int chapterMarkPage(int index) {
+        if (mChapterKeys == null || index < 0 || index >= mChapterKeys.size()) {
+            return -1;
+        }
+        String key = mChapterKeys.get(index);
+        if (key == null || key.isEmpty()) {
+            return -1;
+        }
+        MangaReadingState.Chapter mark = MangaReadingState.get(getContext()).chapter(key);
+        if (mark == null || mark.page <= 0) {
+            return -1;
+        }
+        return mark.page;
     }
 
     /** Authoritative page count: the downloader's real total when known,
@@ -1480,6 +1539,14 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private void saveChapterProgress() {
         if (mChapterProgressKey == null || mFolder == null
                 || !mSettings.bool(MangaSettings.PROGRESS_ENABLED)) {
+            return;
+        }
+        // Nothing is on screen for this chapter (it never opened, or its cache
+        // is still empty): mIndex belongs to the PREVIOUS chapter, and writing
+        // it under this chapter's key is exactly what marked a freshly opened
+        // chapter as fully read and reopened it at its last image.
+        if (mPages.isEmpty()) {
+            Log.i(TAG, "saveChapterProgress skipped (no pages) key=" + currentChapterKey());
             return;
         }
         float frac = 0f;
@@ -2503,12 +2570,21 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             int radius = Math.max(1, preloadRadius());
             int current = currentRemoteIndex();
             if (current + radius >= pageTotal() - 1 && hasChapter(mChapterIndex + 1)) {
-                mChapterProvider.prefetchChapter(mChapterIndex + 1);
+                mChapterProvider.prefetchChapter(mChapterIndex + 1,
+                        prefetchStartFor(mChapterIndex + 1));
             }
             if (current - radius <= 0 && hasChapter(mChapterIndex - 1)) {
-                mChapterProvider.prefetchChapter(mChapterIndex - 1);
+                mChapterProvider.prefetchChapter(mChapterIndex - 1,
+                        prefetchStartFor(mChapterIndex - 1));
             }
         }
+    }
+
+    /** Where a neighbour chapter's disk prefetch starts: the page it was left
+     *  at, so warming it up skips everything already read. */
+    private int prefetchStartFor(int chapterIndex) {
+        int mark = chapterMarkPage(chapterIndex);
+        return mark > 0 ? mark : 0;
     }
 
     /** Fetches a not-yet-cached page of an online chapter in the background.
@@ -3585,11 +3661,42 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         if (mPages.isEmpty()) {
             return;
         }
+        restartPrefetchFrom(index);
         if (mChapterProvider != null) {
             requestRemotePage(index);
             return;
         }
         requestPage(index);
+    }
+
+    /**
+     * A slide on the progress bar defines a NEW reading origin: whatever was
+     * being read ahead for the old position is useless. Drop the in-memory
+     * read-ahead queue, cancel queued page downloads and tell the chapter
+     * downloader to continue from [page] instead, so the transfer stops
+     * feeding pages the user has just skipped over.
+     */
+    private void restartPrefetchFrom(int page) {
+        if (page < 0) {
+            return;
+        }
+        clearFetchQueue();
+        mPrefetchInFlight.clear();
+        if (mNeighbourPreload != null) {
+            mMainHandler.removeCallbacks(mNeighbourPreload);
+            mNeighbourPreload = null;
+        }
+        if (!mPages.isEmpty()) {
+            // Cancelled loads are re-created from the new page by showPage().
+            for (String key : new ArrayList<>(mPendingPages.keySet())) {
+                mPendingPages.remove(key).cancelled = true;
+            }
+            mPreloadExecutor.getQueue().clear();
+        }
+        if (mChapterProvider != null) {
+            mChapterProvider.restartPrefetch(mChapterIndex, page);
+        }
+        Log.i(TAG, "prefetch re-anchored at page " + page);
     }
 
     /** Shows [index] if it is already on disk. If it belongs to the chapter but
@@ -3644,6 +3751,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             int page = Integer.parseInt(mGotoInput.getText().toString().trim());
             if (page >= 1 && page <= pageTotal()) {
                 mGotoDialog.setVisibility(GONE);
+                restartPrefetchFrom(page - 1);
                 if (mChapterProvider != null) {
                     requestRemotePage(page - 1);
                 } else {

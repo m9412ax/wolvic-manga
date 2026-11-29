@@ -320,9 +320,17 @@ object MangaSourceRepository {
 
     private val prefetching = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-    /** Disk-only pre-cache of the first [maxPages] pages of a chapter so the
-     *  reader can switch chapters instantly. Silent: failures are logged. */
-    fun prefetchChapter(context: Context, source: Source, manga: SManga, chapter: SChapter, maxPages: Int) {
+    /** Disk-only pre-cache of [maxPages] pages of a chapter so the reader can
+     *  switch chapters instantly, starting at [startPage] (the page the reader
+     *  would enter at) and walking forward. Silent: failures are logged. */
+    fun prefetchChapter(
+        context: Context,
+        source: Source,
+        manga: SManga,
+        chapter: SChapter,
+        maxPages: Int,
+        startPage: Int = 0,
+    ) {
         val key = source.id.toString() + ":" + chapter.url
         if (!prefetching.add(key)) return
         GlobalScope.launch(Dispatchers.IO) {
@@ -335,15 +343,20 @@ object MangaSourceRepository {
                 // reader actually opens this chapter.
                 val pages = cachedPageList(source, chapter)
                 dir.mkdirs()
+                // Start where the reader would resume and only move FORWARD:
+                // pages before it were already read (and skipped by the
+                // existingPage check below), so pulling them first is waste.
+                val from = pages.indexOfFirst { it.index >= startPage }.let { if (it < 0) pages.size else it }
                 var done = 0
-                for (page in pages) {
+                for (i in from until pages.size) {
                     if (done >= maxPages) break
+                    val page = pages[i]
                     if (existingPage(dir, page.index) == null) {
                         fetchPageWithRetry(source, page, dir)
                     }
                     done++
                 }
-                Log.i(TAG, "prefetch ${source.name} '${chapter.name}' $done pages -> $dir")
+                Log.i(TAG, "prefetch ${source.name} '${chapter.name}' from#${startPage} $done pages -> $dir")
                 enforceCacheCap(context)
             } catch (e: Throwable) {
                 Log.w(TAG, "prefetch failed: ${source.name} '${chapter.name}' (${e.message})")

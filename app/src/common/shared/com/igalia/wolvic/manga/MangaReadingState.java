@@ -137,10 +137,37 @@ public final class MangaReadingState {
         return false;
     }
 
+    /**
+     * Page index that can plausibly belong to a chapter of [count] pages, or
+     * -1 when the stored value cannot (a NeeView row whose "page" came from a
+     * date inside a file name, an index left over from another chapter…).
+     * A value that overshoots by a page or two is a shortened/edited folder
+     * and is clamped; a wild one is dropped so it can never paint a whole
+     * chapter green or send "继续阅读" to its last image.
+     */
+    public static int sanePage(int page, int count) {
+        if (page < 0) {
+            return -1;
+        }
+        if (count <= 0) {
+            return page;
+        }
+        if (page < count) {
+            return page;
+        }
+        return page <= count + 2 ? count - 1 : -1;
+    }
+
     /** Records the highest page reached in a chapter. Runs on the UI thread. */
     public void noteChapter(String key, int page, int total) {
-        if (TextUtils.isEmpty(key)) {
+        if (TextUtils.isEmpty(key) || page < 0) {
             return;
+        }
+        // Never store a page beyond the chapter's own length: a single bad
+        // index used to mark every image read AND reopen the chapter at its
+        // last image, permanently.
+        if (total > 0) {
+            page = Math.min(page, total - 1);
         }
         load();
         Chapter chapter = mChapters.get(key);
@@ -305,6 +332,9 @@ public final class MangaReadingState {
         for (Chapter in : incoming) {
             if (in == null || TextUtils.isEmpty(in.key)) {
                 continue;
+            }
+            if (in.total > 0 && in.page > in.total - 1) {
+                in.page = in.total - 1;
             }
             Chapter local = mChapters.get(in.key);
             if (local == null) {

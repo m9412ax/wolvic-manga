@@ -50,6 +50,23 @@ public class MangaChapterSession {
         void prefetchChapter(int index);
 
         /**
+         * Disk pre-cache starting at [startPage] and walking FORWARD.
+         * The reader passes the page that chapter was left at, so warming up a
+         * neighbour skips everything the user has already read instead of
+         * always pulling page 1.
+         */
+        default void prefetchChapter(int index, int startPage) {
+            prefetchChapter(index);
+        }
+
+        /**
+         * The reader jumped inside the current chapter (progress bar / 跳页):
+         * drop the pending download order and continue from [page] instead, so
+         * the transfer stops feeding the old position.
+         */
+        default void restartPrefetch(int index, int page) { }
+
+        /**
          * Fetches ONE page of a chapter on demand. Used when the bulk download
          * gave up on a page (its retries failed) and the reader is now sitting
          * on it: better one targeted retry than a page that never opens.
@@ -151,6 +168,11 @@ public class MangaChapterSession {
 
             @Override
             public void prefetchChapter(int i) {
+                prefetchChapter(i, 0);
+            }
+
+            @Override
+            public void prefetchChapter(int i, int startPage) {
                 if (i < 0 || i >= chapters.size()) {
                     return;
                 }
@@ -160,7 +182,7 @@ public class MangaChapterSession {
                 // cannot monopolise the connection.
                 MangaSourceRepository.INSTANCE.prefetchChapter(context, source, manga,
                         chapters.get(i), Math.min(120,
-                                RemoteChapterLoader.pagesByBudget(context, 0L)));
+                                RemoteChapterLoader.pagesByBudget(context, 0L)), startPage);
             }
 
             @Override
@@ -232,10 +254,24 @@ public class MangaChapterSession {
 
             @Override
             public void prefetchChapter(int i) {
+                prefetchChapter(i, 0);
+            }
+
+            @Override
+            public void prefetchChapter(int i, int startPage) {
                 if (i < 0 || i >= chapters.size()) return;
-                // Capacity based (SMB / 115): fill up to the disk budget.
+                // Capacity based (SMB / 115): fill up to the disk budget,
+                // starting where the reader would enter (its last read page)
+                // and moving forward - pages already read are skipped.
                 RemoteChapterLoader.prefetch(manga, chapters.get(i), dirs.get(i),
-                        Math.min(120, RemoteChapterLoader.pagesByBudget(context, 0L)));
+                        Math.min(120, RemoteChapterLoader.pagesByBudget(context, 0L)),
+                        startPage);
+            }
+
+            @Override
+            public void restartPrefetch(int i, int page) {
+                if (i < 0 || i >= chapters.size() || page < 0) return;
+                RemoteChapterLoader.restart(dirs.get(i), page);
             }
 
             @Override
