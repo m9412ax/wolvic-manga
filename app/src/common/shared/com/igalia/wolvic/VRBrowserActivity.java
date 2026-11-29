@@ -721,6 +721,14 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
         }
         // Reset so the dialog will show again on resume.
         mConnectionAvailable = true;
+        // Headset removed / app sent to the background while reading: no close
+        // event follows, so flush the mark and sync it from here.
+        if (mMangaUiMode == UI_READER && mMangaReader != null) {
+            mMangaReader.persistState();
+            if (mMangaLibrary != null) {
+                mMangaLibrary.onReaderClosed(null);
+            }
+        }
         if (mOffscreenDisplay != null) {
             mOffscreenDisplay.onPause();
         }
@@ -2677,6 +2685,12 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
             case "WEBDAV":
             case "EXTENSIONS": {
                 String page = "MANGA".equals(action) ? mMangaPage : action;
+                // Leaving the reader from the control bar must take the same
+                // exit path as 返回 (persist + sync); previously it just swapped
+                // the UI mode, so the session's page was never written.
+                if (mMangaUiMode == UI_READER) {
+                    closeMangaReader();
+                }
                 mMangaPage = page;
                 setUiMode(UI_LIBRARY);
                 if (mMangaLibrary != null) {
@@ -2690,6 +2704,13 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
             case "BROWSER":
                 // Toggle between the browser and the manga shelf so the control
                 // bar's browser button always offers a way back.
+                if (mMangaUiMode == UI_READER) {
+                    // Same reason as above: the reader has to be closed through
+                    // its own path so the mark is saved and pushed.
+                    closeMangaReader();
+                    setUiMode(UI_BROWSER);
+                    break;
+                }
                 setUiMode(mMangaUiMode == UI_BROWSER ? UI_LIBRARY : UI_BROWSER);
                 break;
             case "SETTINGS":
@@ -2804,7 +2825,10 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
             mMangaReader.persistState();
         }
         setUiMode(UI_LIBRARY);
-        if (chapterKey != null && mMangaLibrary != null) {
+        if (mMangaLibrary != null) {
+            // Notify even without a chapter change: persistState() above wrote
+            // this session's mark and the shelf uses the callback as its sync
+            // point. A null key means "nothing to park the browser on".
             mMangaLibrary.onReaderClosed(chapterKey);
         }
     }

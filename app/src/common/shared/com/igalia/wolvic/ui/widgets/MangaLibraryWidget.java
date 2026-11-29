@@ -198,6 +198,9 @@ public class MangaLibraryWidget extends UIWidget {
     private long mLastAutoPullMs;
     private long mLastAutoPushMs;
     private boolean mForcePullNext;
+    /** A push is owed but was held back by the 30 s gate / a running cycle. */
+    private boolean mPushPending;
+    private final Runnable mPushRetry = this::maybeAutoPush;
 
     private String mWebDavUrl = "";
     private String mWebDavStatus = "未连接";
@@ -1788,6 +1791,10 @@ public class MangaLibraryWidget extends UIWidget {
             mLastAutoPushMs = mLastAutoPullMs;
             mMain.post(() -> {
                 mSyncRunning = false;
+                // A push that arrived while this cycle was running.
+                if (mPushPending) {
+                    mMain.post(mPushRetry);
+                }
                 // Silent when automatic: an unreachable share must not
                 // interrupt someone who just opened a book.
                 if (!automatic || !result.ok) {
@@ -1820,15 +1827,29 @@ public class MangaLibraryWidget extends UIWidget {
         runSync(true);
     }
 
-    /** After reading, push the freshly written chapter mark (debounced). */
+    /** After reading, push the freshly written chapter mark (debounced).
+     *  Leaving the reader can happen twice inside the 30 s window (read two
+     *  pages, back, read two more); the second exit used to be dropped and the
+     *  PC never saw that progress, so a blocked push is re-armed instead. */
     private void maybeAutoPush() {
         if (!mSettings.bool(MangaSettings.SYNC_ENABLED)
                 || !mSettings.bool(MangaSettings.SYNC_AUTO_PUSH)) {
+            mPushPending = false;
             return;
         }
-        if (System.currentTimeMillis() - mLastAutoPushMs < 30 * 1000L) {
+        mPushPending = true;
+        long wait = 30 * 1000L - (System.currentTimeMillis() - mLastAutoPushMs);
+        if (wait > 0) {
+            mMain.removeCallbacks(mPushRetry);
+            mMain.postDelayed(mPushRetry, wait + 300L);
             return;
         }
+        // A cycle is already running: runSync() would drop the request
+        // silently. Keep the flag and retry from the completion callback.
+        if (mSyncRunning) {
+            return;
+        }
+        mPushPending = false;
         runSync(true);
     }
 
@@ -4527,10 +4548,13 @@ public class MangaLibraryWidget extends UIWidget {
      * the chapter that was actually on screen instead of the entry folder.
      */
     public void onReaderClosed(@Nullable String chapterKey) {
+        // Every exit is a sync point: reading a few pages without changing
+        // chapters also wrote a mark that has to reach the PC, and that path
+        // used to return here before pushing anything.
+        maybeAutoPush();
         if (chapterKey == null || chapterKey.isEmpty()) {
             return;
         }
-        maybeAutoPush();
         if (chapterKey.startsWith("smb://")) {
             String prefix = "smb://" + mSettings.text(MangaSettings.SMB_HOST) + "/"
                     + mSettings.text(MangaSettings.SMB_SHARE) + "/";
