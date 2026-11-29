@@ -1500,7 +1500,23 @@ public class MangaLibraryWidget extends UIWidget {
         }
         ((VRBrowserActivity) context).openMangaReaderSession(session);
         Log.i(TAG, "openLocalSession root=" + root.getAbsolutePath()
-                + " chapters=" + chapters.size() + " index=" + index + " page=" + page);
+                + " chapters=" + chapters.size() + " index=" + index + " page=" + page
+                + " order=" + summarizeChapters(chapters));
+    }
+
+    /** First few chapter names of a playlist, for the log only. */
+    private static String summarizeChapters(List<File> chapters) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < chapters.size() && i < 6; i++) {
+            if (i > 0) {
+                sb.append(" > ");
+            }
+            sb.append(chapters.get(i).getName());
+        }
+        if (chapters.size() > 6) {
+            sb.append(" > …");
+        }
+        return sb.toString();
     }
 
     /** True when [dir] holds image/video files itself (so it is a chapter). */

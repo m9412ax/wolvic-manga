@@ -1537,6 +1537,14 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         }
         final int index = mChapterIndex;
         final File dir = mChapterDirs.get(index);
+        // A folder that holds both pages and sub-folders is a chapter of its
+        // own playlist AND the root of the book, so deleting it would take
+        // every sub-chapter with it. Whole books go from the shelf, not here.
+        if (dir != null && mChapterProgressKey != null
+                && mChapterProgressKey.equals("local:" + dir.getAbsolutePath())) {
+            showHint("这是书本根目录，删除会连所有子章节一起删掉");
+            return;
+        }
         final String name = dir == null ? "本章" : dir.getName();
         final String remote = mRemoteManga == null ? "" : "并同步删除 SMB / 网盘上的文件，";
         final int total = mChapterDirs.size();
