@@ -757,8 +757,22 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         List<File> images = new ArrayList<>();
         String[] imageExt = mSettings.imageExtensions();
         String[] videoExt = mSettings.videoExtensions();
-        collectFiles(folder, mSettings.bool(MangaSettings.SOURCE_RECURSIVE) ? 2 : 0,
-                imageExt, videoExt, images, videos);
+        // 递归扫描 must not swallow a sub-folder that is its own chapter: the
+        // playlist already lists it, so its pages would appear twice.
+        int scanDepth = mSettings.bool(MangaSettings.SOURCE_RECURSIVE) ? 2 : 0;
+        if (scanDepth > 0 && mChapterDirs != null && folder != null) {
+            String prefix = folder.getAbsolutePath() + File.separator;
+            for (File dir : mChapterDirs) {
+                if (dir != null && !dir.equals(folder)
+                        && dir.getAbsolutePath().startsWith(prefix)
+                        && dir.getParentFile() != null
+                        && dir.getParentFile().equals(folder)) {
+                    scanDepth = 0;
+                    break;
+                }
+            }
+        }
+        collectFiles(folder, scanDepth, imageExt, videoExt, images, videos);
         boolean natural = mSettings.bool(MangaSettings.SOURCE_NATURAL_SORT);
         java.util.Comparator<File> comparator = natural
                 ? (a, b) -> MangaCoverAdapter.naturalCompare(a.getName(), b.getName())

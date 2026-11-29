@@ -1191,6 +1191,10 @@ public class MangaLibraryWidget extends UIWidget {
         item.percent = progress.percent;
         item.state = state.stateOfFolder(path);
         int chapters = countChapterDirs(dir);
+        if (hasDirectMedia(dir)) {
+            // The folder's own pages are a chapter of the playlist too.
+            chapters++;
+        }
         StringBuilder meta = new StringBuilder();
         if (chapters > 0) {
             meta.append(chapters).append(" 章");
@@ -1434,16 +1438,16 @@ public class MangaLibraryWidget extends UIWidget {
             return;
         }
         File root = folder;
-        List<File> chapters = mediaSubDirs(folder);
+        List<File> chapters = chapterPlaylist(folder);
         if (chapters.size() < 2) {
+            // A lone chapter still belongs to its book, so climb one level and
+            // let page turns cross into the sibling chapters - including the
+            // parent's own pages when it holds both pages and folders.
             File parent = folder.getParentFile();
-            List<File> siblings = mediaSubDirs(parent);
+            List<File> siblings = chapterPlaylist(parent);
             if (siblings.size() >= 2 && siblings.contains(folder)) {
                 root = parent;
                 chapters = siblings;
-            } else {
-                chapters = new ArrayList<>();
-                chapters.add(folder);
             }
         }
         // A folder that directly contains pages IS a chapter of the manga, not
@@ -1451,13 +1455,17 @@ public class MangaLibraryWidget extends UIWidget {
         // restore its own page - jumping to whichever chapter the whole book
         // was left at is exactly what made "继续阅读" open the wrong chapter.
         final boolean folderIsChapter = hasDirectMedia(folder);
+        // ... unless this folder IS the root of the playlist being opened: then
+        // the saved index was written by this very list and resuming at it is
+        // exactly right (it may point at one of the sub-chapters).
+        final boolean ownPlaylist = root.equals(folder);
         int index = Math.max(0, chapters.indexOf(folder));
         int page = 0;
         float frac = 0f;
         if (resume) {
             float[] saved = MangaReaderWidget.readChapterProgress(
                     progressPrefs(), "local:" + root.getAbsolutePath());
-            if (saved != null && !folderIsChapter) {
+            if (saved != null && (!folderIsChapter || ownPlaylist)) {
                 index = Math.max(0, Math.min((int) saved[0], chapters.size() - 1));
                 page = (int) saved[1];
                 frac = saved[2];
@@ -1510,6 +1518,54 @@ public class MangaLibraryWidget extends UIWidget {
             }
         }
         return false;
+    }
+
+    /**
+     * Chapter playlist of a local manga root, in reading order.
+     *
+     * <p>A folder that holds pages itself is a chapter of its own, and it comes
+     * first: reading a folder that holds both pages and sub-folders shows the
+     * pages, then walks into the sub-folders one by one, and only after the
+     * last sub-chapter does the reader cross into the next chapter of the book.
+     * Turning back goes the other way round - sub-chapters in reverse, then the
+     * folder's own pages. Before this, such a folder's own images could not be
+     * reached at all: the playlist only ever contained its sub-folders.
+     *
+     * <p>Folders that hold no pages are pure containers (a "卷" folder, a
+     * mirrored download root) and are expanded in place instead of becoming an
+     * empty chapter.
+     */
+    private List<File> chapterPlaylist(File root) {
+        List<File> out = new ArrayList<>();
+        if (root == null || !root.isDirectory()) {
+            return out;
+        }
+        if (hasDirectMedia(root)) {
+            out.add(root);
+        }
+        appendChapterDirs(root, out, 0);
+        if (out.isEmpty()) {
+            out.add(root);
+        }
+        return out;
+    }
+
+    private void appendChapterDirs(File dir, List<File> out, int depth) {
+        // Deep nesting is rare and a cycle would be fatal: cap the walk.
+        if (depth >= 5) {
+            return;
+        }
+        for (File child : mediaSubDirs(dir)) {
+            if (hasDirectMedia(child)) {
+                if (!out.contains(child)) {
+                    out.add(child);
+                }
+                appendChapterDirs(child, out, depth + 1);
+            } else {
+                // Container only: its own entry would open an empty chapter.
+                appendChapterDirs(child, out, depth + 1);
+            }
+        }
     }
 
     private List<File> mediaSubDirs(File dir) {
@@ -2986,8 +3042,8 @@ public class MangaLibraryWidget extends UIWidget {
         StringBuilder sb = new StringBuilder();
         sb.append(local ? "本地文件" : shelfBadge(mBookRemoteKey));
         if (local) {
-            int chapters = countChapterDirs(mBookDir);
-            sb.append(" · ").append(chapters > 0 ? chapters + " 章" : "单章");
+            int chapters = chapterPlaylist(mBookDir).size();
+            sb.append(" · ").append(chapters > 1 ? chapters + " 章" : "单章");
         } else if (progress.chapters > 0) {
             // NeeView imported marks give per-chapter progress even before any
             // chapter was opened in VR — surface it on the book card.
@@ -3041,16 +3097,13 @@ public class MangaLibraryWidget extends UIWidget {
 
     /** Chapter rows: tapping one starts reading at that chapter. */
     private void listBookChapters(LinearLayout content, File folder) {
-        List<File> chapters = mediaSubDirs(folder);
-        if (chapters.isEmpty()) {
-            chapters = new ArrayList<>();
-            chapters.add(folder);
-        }
+        // Same playlist the reader gets, so the numbering and the order here
+        // match what page turns actually do (root pages, then sub-chapters).
+        List<File> chapters = chapterPlaylist(folder);
         MangaReadingState state = MangaReadingState.get(getContext());
-        // Only real sub-folders are chapters; the single synthetic entry is the
-        // book folder itself and must never be deleted from a chapter row.
-        final boolean hasChapters = chapters.size() > 1
-                || !chapters.get(0).equals(folder);
+        // Only real sub-folders are chapters; the book folder itself is never
+        // deleted from a chapter row (that would delete the whole book).
+        final boolean hasChapters = chapters.size() > 1;
         int index = 0;
         View latestRow = null;
         for (File chapter : chapters) {
@@ -3063,8 +3116,9 @@ public class MangaLibraryWidget extends UIWidget {
                     : "  ·  " + Math.min(mark.page + 1, Math.max(1, mark.total))
                     + (mark.total > 0 ? "/" + mark.total : "") + " 页";
             final File chapterDir = chapter;
+            final boolean isBookFolder = chapterDir.equals(folder);
             final Runnable deleteAction;
-            if (hasChapters) {
+            if (hasChapters && !isBookFolder) {
                 deleteAction = () -> confirmChapterDelete(idx + ". " + chapterDir.getName(),
                         "会删除本地文件夹：\n" + chapterDir.getAbsolutePath()
                                 + "\n里面的图片 / 视频一并删除，无法恢复。",
@@ -3075,7 +3129,16 @@ public class MangaLibraryWidget extends UIWidget {
             }
             Button row = addBookChapterButton(content,
                     prefix + idx + ". " + chapter.getName() + tail,
-                    () -> openLocalSession(chapterDir, null, true),
+                    () -> {
+                        if (hasChapters) {
+                            // Stay inside the book: its playlist is what page
+                            // turns walk through, so opening a chapter must not
+                            // throw the neighbouring chapters away.
+                            openChapterRow(folder, chapterDir);
+                        } else {
+                            openLocalSession(chapterDir, null, true);
+                        }
+                    },
                     deleteAction);
             // Chapters are listed in reading order: the last one with a mark
             // is the furthest chapter read, regardless of open order.
@@ -3084,6 +3147,29 @@ public class MangaLibraryWidget extends UIWidget {
             }
         }
         mBookJumpRow = latestRow;
+    }
+
+    /** Opens a book at one of its chapters while keeping the whole playlist,
+     *  so page turns still cross into the neighbouring chapters. */
+    private void openChapterRow(File book, File chapter) {
+        if (book == null || chapter == null) {
+            return;
+        }
+        Context context = getContext();
+        if (!(context instanceof VRBrowserActivity)) {
+            return;
+        }
+        List<File> chapters = chapterPlaylist(book);
+        int index = Math.max(0, chapters.indexOf(chapter));
+        int page = progressPrefs().getInt("page:" + chapter.getAbsolutePath(), 0);
+        MangaChapterSession session = MangaChapterSession.local(
+                book, chapters, index, page, 0f, null);
+        noteHistory(HIST_LOCAL, "local:" + book.getAbsolutePath(), book.getName(),
+                book.getAbsolutePath(), chapters.get(index).getAbsolutePath());
+        ((VRBrowserActivity) context).openMangaReaderSession(session);
+        Log.i(TAG, "openChapterRow book=" + book.getAbsolutePath()
+                + " chapter=" + chapter.getName() + " index=" + index
+                + " page=" + page + " chapters=" + chapters.size());
     }
 
     /** Jumps to the file manager at [dir] (used by 打开本地文件夹). */
@@ -5009,11 +5095,7 @@ public class MangaLibraryWidget extends UIWidget {
         if (folder == null) return;
         Context context = getContext();
         if (!(context instanceof VRBrowserActivity)) return;
-        List<File> chapters = mediaSubDirs(folder);
-        if (chapters.isEmpty()) {
-            chapters = new ArrayList<>();
-            chapters.add(folder);
-        }
+        List<File> chapters = chapterPlaylist(folder);
         int page = 0;
         float frac = 0f;
         int index = 0;
