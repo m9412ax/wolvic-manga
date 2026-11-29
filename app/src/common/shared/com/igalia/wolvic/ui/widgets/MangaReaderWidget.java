@@ -1560,8 +1560,15 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         // number. Saving the position is what re-opened a chapter at page 1
         // after it had been left at its end.
         final int pageNo = mChapterProvider != null ? currentRemoteIndex() : mIndex;
+        // The chapter's canonical key rides along after a TAB: it lets the
+        // bookshelf resolve the exact chapter instead of guessing a playlist
+        // index (a wrong index + a page of a longer chapter = "继续阅读" landing
+        // on the last image of the wrong chapter).
+        String key = currentChapterKey();
+        String value = mChapterIndex + "|" + pageNo + "|" + frac
+                + (key == null || key.isEmpty() ? "" : "\t" + key);
         progressPrefs().edit()
-                .putString("chap:" + mChapterProgressKey, mChapterIndex + "|" + pageNo + "|" + frac)
+                .putString("chap:" + mChapterProgressKey, value)
                 .apply();
         MangaReadingState.get(getContext()).noteChapter(
                 currentChapterKey(), pageNo, pageTotal());
@@ -1727,8 +1734,11 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         if (raw == null) {
             return null;
         }
-        String[] parts = raw.split("\\|");
-        if (parts.length != 3) {
+        // Newer values carry "\t<chapterKey>"; older ones are the bare triple.
+        int tab = raw.indexOf('\t');
+        String head = tab >= 0 ? raw.substring(0, tab) : raw;
+        String[] parts = head.split("\\|");
+        if (parts.length < 3) {
             return null;
         }
         try {
@@ -1737,6 +1747,21 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         } catch (NumberFormatException e) {
             return null;
         }
+    }
+
+    /** Chapter key stored next to the legacy progress value, or null when the
+     *  value was written by an older build (or nothing was saved). */
+    @Nullable
+    public static String readChapterKey(SharedPreferences prefs, String progressKey) {
+        String raw = prefs.getString("chap:" + progressKey, null);
+        if (raw == null) {
+            return null;
+        }
+        int tab = raw.indexOf('\t');
+        if (tab < 0 || tab + 1 >= raw.length()) {
+            return null;
+        }
+        return raw.substring(tab + 1);
     }
 
     private static void collectFiles(File dir, int depth, String[] imageExt, String[] videoExt,

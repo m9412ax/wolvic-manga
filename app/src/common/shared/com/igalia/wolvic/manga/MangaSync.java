@@ -464,8 +464,11 @@ public final class MangaSync {
             }
             siblings.sort(NaturalOrder.INSTANCE);
             int index = Math.max(0, siblings.indexOf(key));
+            // The chapter's own key rides along after a TAB: this list only
+            // holds MARKED chapters, so [index] is not the real playlist index
+            // and the bookshelf must be able to resolve the chapter directly.
             editor.putString("chap:" + legacyKey,
-                    index + "|" + Math.max(0, mark.page) + "|0");
+                    index + "|" + Math.max(0, mark.page) + "|0\t" + key);
         }
         editor.apply();
         Log.i(TAG, "updated legacy resume for " + changedKeys.size() + " chapters");

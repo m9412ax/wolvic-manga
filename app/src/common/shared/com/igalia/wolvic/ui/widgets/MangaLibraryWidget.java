@@ -1465,12 +1465,25 @@ public class MangaLibraryWidget extends UIWidget {
         if (resume) {
             float[] saved = MangaReaderWidget.readChapterProgress(
                     progressPrefs(), "local:" + root.getAbsolutePath());
-            if (saved != null && (!folderIsChapter || ownPlaylist)) {
-                index = Math.max(0, Math.min((int) saved[0], chapters.size() - 1));
+            // Resolve the chapter by its KEY when the stored value carries one:
+            // the playlist index is only a hint (the PC sync writes it from a
+            // partial list of marks) and a wrong index reopened a different
+            // chapter, whose page then clamped to the last image.
+            String savedKey = MangaReaderWidget.readChapterKey(
+                    progressPrefs(), "local:" + root.getAbsolutePath());
+            int savedIdx = savedKey == null || savedKey.isEmpty()
+                    ? -1 : chapters.indexOf(new File(savedKey));
+            if (saved != null && savedIdx < 0) {
+                savedIdx = (int) saved[0];
+            }
+            boolean savedIsThisFolder = savedIdx >= 0 && savedIdx < chapters.size()
+                    && chapters.get(savedIdx).equals(folder);
+            if (saved != null && (!folderIsChapter || ownPlaylist || savedIsThisFolder)) {
+                index = Math.max(0, Math.min(savedIdx, chapters.size() - 1));
                 page = (int) saved[1];
                 frac = saved[2];
             } else if (saved != null) {
-                if ((int) saved[0] == index) {
+                if (savedIdx == index) {
                     page = (int) saved[1];
                     frac = saved[2];
                 } else {
@@ -5122,7 +5135,13 @@ public class MangaLibraryWidget extends UIWidget {
         float[] saved = MangaReaderWidget.readChapterProgress(
                 progressPrefs(), "local:" + folder.getAbsolutePath());
         if (saved != null) {
-            index = Math.max(0, Math.min((int) saved[0], chapters.size() - 1));
+            // The chapter key (when present) beats the stored index.
+            String savedKey = MangaReaderWidget.readChapterKey(
+                    progressPrefs(), "local:" + folder.getAbsolutePath());
+            int savedIdx = savedKey == null || savedKey.isEmpty()
+                    ? -1 : chapters.indexOf(new File(savedKey));
+            index = savedIdx >= 0 ? savedIdx
+                    : Math.max(0, Math.min((int) saved[0], chapters.size() - 1));
             page = (int) saved[1];
             frac = saved[2];
         }
