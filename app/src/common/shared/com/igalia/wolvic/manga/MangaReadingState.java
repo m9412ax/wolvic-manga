@@ -8,6 +8,7 @@ package com.igalia.wolvic.manga;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.text.TextUtils;
+import android.util.Log;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -40,6 +41,8 @@ import java.util.List;
  * dependency.
  */
 public final class MangaReadingState {
+
+    private static final String TAG = "MangaReadingState";
 
     /** No border at all. */
     public static final int NONE = 0;
@@ -163,12 +166,6 @@ public final class MangaReadingState {
         if (TextUtils.isEmpty(key) || page < 0) {
             return;
         }
-        // Never store a page beyond the chapter's own length: a single bad
-        // index used to mark every image read AND reopen the chapter at its
-        // last image, permanently.
-        if (total > 0) {
-            page = Math.min(page, total - 1);
-        }
         load();
         Chapter chapter = mChapters.get(key);
         if (chapter == null) {
@@ -176,6 +173,23 @@ public final class MangaReadingState {
             mChapters.put(key, chapter);
         }
         boolean changed = false;
+        if (total > 0) {
+            page = Math.min(page, total - 1);
+            // A stored mark far beyond the chapter's REAL length is corrupt (a
+            // PC history row whose "page" came from a date inside a file name).
+            // Only ever raising the value kept such a chapter fully green
+            // forever, so heal it now that the true page count is known.
+            if (chapter.page > total + 2) {
+                Log.i(TAG, "healing corrupt mark " + key + " " + chapter.page + " -> " + page
+                        + " (" + total + " pages)");
+                chapter.page = page;
+                changed = true;
+            }
+            if (chapter.total > total && chapter.page >= chapter.total) {
+                chapter.total = total;
+                changed = true;
+            }
+        }
         if (page > chapter.page) {
             chapter.page = page;
             changed = true;
