@@ -166,9 +166,16 @@ public final class Manga3DCutout {
             return null;
         }
         final float subjectLevel = subjectSum / subjectCount;
+        // Two planes that are almost at the same depth have nothing to float:
+        // a cut-out would just slice the artwork. Warp it instead.
+        if (subjectLevel - bgLevel < 0.10f) {
+            Log.i(TAG, "cutout: planes too close (" + bgLevel + " -> "
+                    + subjectLevel + "), using warp");
+            return null;
+        }
 
         // --- layers ---------------------------------------------------------
-        final byte[] alpha = feather(mask, outW, outH);
+        final byte[] alpha = buildAlpha(mask, pixels, outW, outH);
         final int[] background = inpaint(pixels, mask, outW, outH);
 
         // The subject is displaced as a whole, rounded to an integer so the
@@ -397,25 +404,141 @@ public final class Manga3DCutout {
         return raw;
     }
 
-    /** One 3x3 box pass: a half-pixel ramp inside and outside the silhouette,
-     *  which is all the anti-aliasing a cutout needs. */
-    private static byte[] feather(byte[] mask, int w, int h) {
-        final int n = w * h;
-        final byte[] out = new byte[n];
+    /**
+     * Turns the binary mask into an alpha channel that follows real colour
+     * edges instead of the depth map's blocky contour.
+     *
+     * <p>A silhouette thresholded straight from a 518 px depth map is too
+     * smooth: it cuts through fingers, hair and sword blades, and the result
+     * reads as a sticker with pieces missing. A guided filter - the cheapest
+     * form of image matting - re-aligns it with the artwork: inside a region of
+     * uniform colour the mask is averaged, across a colour edge it is not, so
+     * the boundary snaps onto the drawn outline. A narrow ramp on top (about a
+     * pixel at full size) removes the stair-stepping a binary mask would show.
+     *
+     * <p>Everything runs at half resolution: the guide is a half-size luma
+     * image, which is enough to follow a drawn line, and it keeps the seven
+     * extra float buffers at a quarter of the cost.
+     */
+    private static byte[] buildAlpha(byte[] mask, int[] pixels, int w, int h) {
+        final int sw = Math.max(8, w / 2);
+        final int sh = Math.max(8, h / 2);
+        final int sn = sw * sh;
+        final float[] guide = new float[sn];
+        final float[] src = new float[sn];
+        for (int y = 0; y < sh; y++) {
+            for (int x = 0; x < sw; x++) {
+                float luma = 0f;
+                int on = 0;
+                for (int dy = 0; dy < 2; dy++) {
+                    final int yy = Math.min(h - 1, y * 2 + dy);
+                    for (int dx = 0; dx < 2; dx++) {
+                        final int xx = Math.min(w - 1, x * 2 + dx);
+                        final int c = pixels[yy * w + xx];
+                        luma += 0.299f * ((c >> 16) & 0xFF)
+                                + 0.587f * ((c >> 8) & 0xFF) + 0.114f * (c & 0xFF);
+                        if (mask[yy * w + xx] != 0) {
+                            on++;
+                        }
+                    }
+                }
+                guide[y * sw + x] = luma / (255f * 4f);
+                src[y * sw + x] = on * 0.25f;
+            }
+        }
+        final float[] ii = new float[sn];
+        final float[] ip = new float[sn];
+        for (int i = 0; i < sn; i++) {
+            ii[i] = guide[i] * guide[i];
+            ip[i] = guide[i] * src[i];
+        }
+        final float[] meanI = blur3(guide, sw, sh, 2);
+        final float[] meanP = blur3(src, sw, sh, 2);
+        final float[] meanII = blur3(ii, sw, sh, 2);
+        final float[] meanIP = blur3(ip, sw, sh, 2);
+        // a = cov / (var + eps), b = meanP - a * meanI; a small eps makes the
+        // filter follow colour edges sharply, which is what a cut-out wants.
+        final float eps = 2e-3f;
+        final float[] qq = new float[sn];
+        for (int i = 0; i < sn; i++) {
+            final float var = meanII[i] - meanI[i] * meanI[i];
+            final float cov = meanIP[i] - meanI[i] * meanP[i];
+            final float a = cov / (var + eps);
+            final float b = meanP[i] - a * meanI[i];
+            qq[i] = a * guide[i] + b;
+        }
+        // Bilinear upsample of the soft mask, then a narrow smoothstep: the
+        // ramp lands around one full-resolution pixel.
+        final byte[] out = new byte[w * h];
         for (int y = 0; y < h; y++) {
+            final float v = y * 0.5f - 0.25f;
+            int y0 = (int) Math.floor(v);
+            float ty = v - y0;
+            if (y0 < 0) {
+                y0 = 0;
+                ty = 0f;
+            } else if (y0 > sh - 2) {
+                y0 = Math.max(0, sh - 2);
+                ty = Math.min(1f, Math.max(0f, ty));
+            }
+            final int y1 = Math.min(sh - 1, y0 + 1);
+            final int r0 = y0 * sw;
+            final int r1 = y1 * sw;
             final int row = y * w;
-            final int up = Math.max(0, y - 1) * w;
-            final int dn = Math.min(h - 1, y + 1) * w;
             for (int x = 0; x < w; x++) {
-                final int l = Math.max(0, x - 1);
-                final int r = Math.min(w - 1, x + 1);
-                int sum = mask[row + l] + mask[row + x] + mask[row + r]
-                        + mask[up + l] + mask[up + x] + mask[up + r]
-                        + mask[dn + l] + mask[dn + x] + mask[dn + r];
-                out[row + x] = (byte) (sum * 255 / 9);
+                final float u = x * 0.5f - 0.25f;
+                int x0 = (int) Math.floor(u);
+                float tx = u - x0;
+                if (x0 < 0) {
+                    x0 = 0;
+                    tx = 0f;
+                } else if (x0 > sw - 2) {
+                    x0 = Math.max(0, sw - 2);
+                    tx = Math.min(1f, Math.max(0f, tx));
+                }
+                final int x1 = Math.min(sw - 1, x0 + 1);
+                final float q = (qq[r0 + x0] * (1 - tx) + qq[r0 + x1] * tx) * (1 - ty)
+                        + (qq[r1 + x0] * (1 - tx) + qq[r1 + x1] * tx) * ty;
+                float t = (q - 0.35f) / 0.30f;
+                if (t < 0f) {
+                    t = 0f;
+                } else if (t > 1f) {
+                    t = 1f;
+                }
+                t = t * t * (3f - 2f * t);
+                out[row + x] = (byte) (t * 255f + 0.5f);
             }
         }
         return out;
+    }
+
+    /**
+     * Separable 3-tap binomial blur, run {@code passes} times. Cheap
+     * approximation of the Gaussian window a guided filter needs.
+     */
+    private static float[] blur3(float[] src, int w, int h, int passes) {
+        float[] a = new float[src.length];
+        float[] b = new float[src.length];
+        System.arraycopy(src, 0, a, 0, src.length);
+        for (int pass = 0; pass < passes; pass++) {
+            for (int y = 0; y < h; y++) {
+                final int row = y * w;
+                for (int x = 0; x < w; x++) {
+                    final int l = row + Math.max(0, x - 1);
+                    final int r = row + Math.min(w - 1, x + 1);
+                    b[row + x] = (a[l] + 2f * a[row + x] + a[r]) * 0.25f;
+                }
+            }
+            for (int y = 0; y < h; y++) {
+                final int row = y * w;
+                final int up = Math.max(0, y - 1) * w;
+                final int dn = Math.min(h - 1, y + 1) * w;
+                for (int x = 0; x < w; x++) {
+                    a[row + x] = (b[up + x] + 2f * b[row + x] + b[dn + x]) * 0.25f;
+                }
+            }
+        }
+        return a;
     }
 
     /**
