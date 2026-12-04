@@ -143,11 +143,14 @@ public final class Manga3DConverter {
     /**
      * The whole per-eye pass, into a caller-owned buffer.
      *
-     * <p>One row at a time: the near field of the row is read once, the display
-     * position of every source column is accumulated into a monotone table, and
-     * then a single left-to-right sweep inverts that table. Two pointers make
-     * the inversion linear, so the pass costs one depth read and one colour tap
-     * per output pixel per eye.
+     * <p>One row at a time: the near field of the row is copied once, then each
+     * output column solves its own source column. The solve is the reference's
+     * bracketed bisection - it assumes nothing about the depth being smooth, so
+     * a step in the depth map is handled as a step. An earlier version built a
+     * monotone display table and inverted it, which is faster but wrong: at a
+     * silhouette the table keeps the farther plane's display position, so a
+     * thin near object (a finger, a blade, a hair strand) collapses into a
+     * single column. Bisecting locally never has that failure mode.
      */
     static boolean composeInto(int[] dst, int[] pixels, float[] near, float[] alpha,
                                int outW, int outH, int eye,
@@ -159,68 +162,91 @@ public final class Manga3DConverter {
         // Left eye: near content moves right, in front of the screen (the
         // reference's `side = view == 0 ? 1 : -1`).
         final float side = eye == 0 ? 1f : -1f;
-        final float k = strength * (outW - 1);
         final float conv = convergence;
-        final float easeSpan = Math.max(1e-4f, EDGE_EASE);
         final float invW = 1f / Math.max(1, outW - 1);
-
-        final float[] disp = new float[outW];
+        final float[] nearRow = new float[outW];
         float peak = 0f;
 
         for (int y = 0; y < outH; y++) {
             final int row = y * outW;
-            // Source column -> display column, forced monotone. A depth step
-            // can put two neighbouring sources in the wrong order; the mapping
-            // the reference bisects is monotone by construction there, and a
-            // non-monotone table would invert to a fold.
-            float prev = -1e9f;
+            System.arraycopy(near, row, nearRow, 0, outW);
             for (int x = 0; x < outW; x++) {
                 final float u = x * invW;
-                // Ease to the screen plane at the borders so the page edge is
-                // continuous (see EDGE_EASE).
-                float edge = Math.min(u / easeSpan, (1f - u) / easeSpan);
-                if (edge > 1f) {
-                    edge = 1f;
-                } else if (edge < 0f) {
-                    edge = 0f;
-                }
-                edge = edge * edge * (3f - 2f * edge);
-                float d = near[row + x];
-                final float shift = side * (d - conv) * k * edge;
-                float p = x + shift;
-                if (p < prev) {
-                    p = prev;
-                }
-                prev = p;
-                disp[x] = p;
-                final float mag = Math.abs(shift);
+                final float ease = edgeEase(u);
+                final float p = solve(nearRow, outW, u, side, strength * ease, conv);
+                final float mag = Math.abs(p - u);
                 if (mag > peak) {
                     peak = mag;
                 }
-            }
-            // Invert: for every output column find the source column whose
-            // display position is at or before it, then interpolate.
-            int lo = 0;
-            for (int x = 0; x < outW; x++) {
-                while (lo < outW - 2 && disp[lo + 1] <= x) {
-                    lo++;
-                }
-                final float d0 = disp[lo];
-                final float d1 = disp[lo + 1];
-                float t = (d1 - d0) > 1e-5f ? (x - d0) / (d1 - d0) : 0f;
-                if (t < 0f) {
-                    t = 0f;
-                } else if (t > 1f) {
-                    t = 1f;
-                }
-                final float s = lo + t;
-                dst[row + x] = sampleRow(pixels, row, outW, s);
+                dst[row + x] = sampleRow(pixels, row, outW, p * (outW - 1));
             }
         }
         if (stats != null && stats.length > 0) {
             stats[0] = peak;
         }
         return true;
+    }
+
+    /** 0 at the page border, 1 inside: the parallax is eased to the screen
+     *  plane so the edge of the page is continuous (see EDGE_EASE). */
+    static float edgeEase(float u) {
+        float e = Math.min(u / EDGE_EASE, (1f - u) / EDGE_EASE);
+        if (e > 1f) {
+            e = 1f;
+        } else if (e < 0f) {
+            e = 0f;
+        }
+        return e * e * (3f - 2f * e);
+    }
+
+    /**
+     * Source position {@code s} in 0..1 whose own parallax lands on {@code u}.
+     *
+     * <p>Straight from the reference's {@code depth_parallax()}: the candidate
+     * can only sit within {@code [u - (1-conv)k, u + conv*k]}, five bisection
+     * steps pin it, and one fixed-point step finishes exactly wherever the
+     * depth is locally constant - which is every flat region, so a page's
+     * artwork is reproduced without any resampling error there.
+     */
+    static float solve(float[] nearRow, int w, float u, float side,
+                       float k, float conv) {
+        if (k <= 0f) {
+            return u;
+        }
+        final float a = u - side * (1f - conv) * k;
+        final float b = u + side * conv * k;
+        float lo = Math.min(a, b);
+        float hi = Math.max(a, b);
+        float p = u;
+        for (int i = 0; i < 5; i++) {
+            p = 0.5f * (lo + hi);
+            final float n = nearAt(nearRow, w, p);
+            if (p + side * (n - conv) * k > u) {
+                hi = p;
+            } else {
+                lo = p;
+            }
+        }
+        p = 0.5f * (lo + hi);
+        p = u - side * (nearAt(nearRow, w, p) - conv) * k;
+        if (p < 0f) {
+            return 0f;
+        }
+        return p > 1f ? 1f : p;
+    }
+
+    /** Linear read of one row of the near field, clamped at both ends. */
+    static float nearAt(float[] nearRow, int w, float p) {
+        final float f = p * (w - 1);
+        if (f <= 0f) {
+            return nearRow[0];
+        }
+        if (f >= w - 1) {
+            return nearRow[w - 1];
+        }
+        final int i = (int) f;
+        final float t = f - i;
+        return nearRow[i] * (1f - t) + nearRow[i + 1] * t;
     }
 
     /**

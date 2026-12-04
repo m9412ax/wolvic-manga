@@ -622,82 +622,36 @@ public final class Manga3DCutout {
                                       int outW, int outH, int eye,
                                       float strength, float convergence) {
         final float side = eye == 0 ? 1f : -1f;
-        final float k = strength * (outW - 1);
-        final float easeSpan = 0.03f;
         final float invW = 1f / Math.max(1, outW - 1);
-        final float[] fgDisp = new float[outW];
-        final float[] bgDisp = new float[outW];
+        final float[] fgRow = new float[outW];
+        final float[] bgRow = new float[outW];
 
         for (int y = 0; y < outH; y++) {
             final int row = y * outW;
-            float lastFg = -1e9f;
-            float lastBg = -1e9f;
+            System.arraycopy(nearFg, row, fgRow, 0, outW);
+            System.arraycopy(nearBg, row, bgRow, 0, outW);
             for (int x = 0; x < outW; x++) {
                 final float u = x * invW;
-                float edge = Math.min(u / easeSpan, (1f - u) / easeSpan);
-                if (edge > 1f) {
-                    edge = 1f;
-                } else if (edge < 0f) {
-                    edge = 0f;
-                }
-                edge = edge * edge * (3f - 2f * edge);
-                final int i = row + x;
+                final float k = strength * Manga3DConverter.edgeEase(u);
 
-                float pf = x + side * (nearFg[i] - convergence) * k * edge;
-                if (pf < lastFg) {
-                    pf = lastFg;
-                }
-                lastFg = pf;
-                fgDisp[x] = pf;
+                final float sFg = Manga3DConverter.solve(fgRow, outW, u, side, k, convergence);
+                final float sBg = Manga3DConverter.solve(bgRow, outW, u, side, k, convergence);
 
-                float pb = x + side * (nearBg[i] - convergence) * k * edge;
-                if (pb < lastBg) {
-                    pb = lastBg;
-                }
-                lastBg = pb;
-                bgDisp[x] = pb;
-            }
-
-            int loFg = 0;
-            int loBg = 0;
-            for (int x = 0; x < outW; x++) {
-                while (loFg < outW - 2 && fgDisp[loFg + 1] <= x) {
-                    loFg++;
-                }
-                while (loBg < outW - 2 && bgDisp[loBg + 1] <= x) {
-                    loBg++;
-                }
-                final float sFg = invert(fgDisp, loFg, x);
-                final float sBg = invert(bgDisp, loBg, x);
-
-                final int bg = Manga3DConverter.sampleRow(background, row, outW, sBg);
+                final int bg = Manga3DConverter.sampleRow(background, row, outW, sBg * (outW - 1));
                 // The matte travels with the subject: sampling it at the
                 // subject's own source column keeps the feathered rim attached
                 // to the outline instead of smearing over the fill.
-                final int sFgI = (int) sFg;
-                final float aT = sFg - sFgI;
+                final float sFgCol = sFg * (outW - 1);
+                final int sFgI = (int) sFgCol;
+                final float aT = sFgCol - sFgI;
                 final int a0 = alpha[row + sFgI] & 0xFF;
                 final int a1 = sFgI + 1 < outW ? alpha[row + sFgI + 1] & 0xFF : a0;
                 final float av = (a0 + (a1 - a0) * aT) / 255f;
-                final int fg = Manga3DConverter.sampleRow(pixels, row, outW, sFg);
+                final int fg = Manga3DConverter.sampleRow(pixels, row, outW, sFgCol);
                 out[row + x] = av <= 0.004f ? bg
                         : (av >= 0.996f ? fg : lerpColor(bg, fg, av));
             }
         }
-    }
-
-    /** Interpolated source column for output column [x], given the monotone
-     *  display table and a cursor already advanced to the bracket. */
-    private static float invert(float[] disp, int lo, int x) {
-        final float d0 = disp[lo];
-        final float d1 = disp[lo + 1];
-        float t = (d1 - d0) > 1e-5f ? (x - d0) / (d1 - d0) : 0f;
-        if (t < 0f) {
-            t = 0f;
-        } else if (t > 1f) {
-            t = 1f;
-        }
-        return lo + t;
     }
 
     private static int lerpColor(int a, int b, float t) {
