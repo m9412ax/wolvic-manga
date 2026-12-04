@@ -65,25 +65,25 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginEnd="14dp"
-                android:text="深度质量"
+                android:text="立体模式"
                 android:textColor="#FFD0D0DC"
                 android:textSize="21sp" />
 
             <Button
-                android:id="@+id/threeDFast"
+                android:id="@+id/threeDModeStatic"
                 android:layout_width="0dp"
                 android:layout_height="76dp"
                 android:layout_weight="1"
                 android:layout_marginEnd="10dp"
-                android:text="流畅"
+                android:text="3D 静态"
                 android:textSize="26sp" />
 
             <Button
-                android:id="@+id/threeDFine"
+                android:id="@+id/threeDModeSpatial"
                 android:layout_width="0dp"
                 android:layout_height="76dp"
                 android:layout_weight="1"
-                android:text="精细"
+                android:text="空间立体"
                 android:textSize="26sp" />
         </LinearLayout>
 
@@ -91,7 +91,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="流畅 392 px / 精细 518 px 的深度估算，眼图按屏幕分辨率生成"
+            android:text="3D 静态：主体整体抠出悬浮，轮廓与文字不被拉伸；空间立体：整幅画面按深度连续推拉，景深更自然但边缘略柔"
             android:textColor="#FF8C8C98"
             android:textSize="15sp" />
 
@@ -138,7 +138,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="数值越大人物越往眼前凸出；调到最高仍无变化说明该页深度差本身很小"
+            android:text="数值越大主体越往眼前浮出；静态模式 50% 即有明显悬浮感"
             android:textColor="#FF8C8C98"
             android:textSize="15sp" />
 

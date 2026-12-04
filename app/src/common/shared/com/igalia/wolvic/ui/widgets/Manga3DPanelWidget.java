@@ -84,8 +84,8 @@ public class Manga3DPanelWidget extends UIWidget {
     private TextView mStatus;
     private TextView mStrength;
     private Button mToggle;
-    private Button mFast;
-    private Button mFine;
+    private Button mStatic;
+    private Button mSpatial;
     private Button mMinus;
     private Button mPlus;
 
@@ -102,8 +102,8 @@ public class Manga3DPanelWidget extends UIWidget {
         mStatus = findViewById(R.id.threeDStatus);
         mStrength = findViewById(R.id.threeDStrength);
         mToggle = findViewById(R.id.threeDToggle);
-        mFast = findViewById(R.id.threeDFast);
-        mFine = findViewById(R.id.threeDFine);
+        mStatic = findViewById(R.id.threeDModeStatic);
+        mSpatial = findViewById(R.id.threeDModeSpatial);
         mMinus = findViewById(R.id.threeDMinus);
         mPlus = findViewById(R.id.threeDPlus);
         View close = findViewById(R.id.threeDClose);
@@ -118,8 +118,8 @@ public class Manga3DPanelWidget extends UIWidget {
                     !mSettings.bool(MangaSettings.READER_3D_ENABLED));
             applyChange();
         });
-        mFast.setOnClickListener(v -> setMode(0));
-        mFine.setOnClickListener(v -> setMode(1));
+        mStatic.setOnClickListener(v -> setMode(MangaSettings.MODE_STATIC));
+        mSpatial.setOnClickListener(v -> setMode(MangaSettings.MODE_SPATIAL));
         // Ten-percent steps: five was too fine to see across the parallax range.
         mMinus.setOnClickListener(v -> stepStrength(-10));
         mPlus.setOnClickListener(v -> stepStrength(10));
@@ -154,11 +154,12 @@ public class Manga3DPanelWidget extends UIWidget {
         final int pct = mSettings.integer(MangaSettings.READER_3D_STRENGTH);
         mToggle.setText(on ? "关闭 3D" : "开启 3D");
         mStrength.setText(pct + "%");
-        // The active quality greys out so the pair reads as a choice.
-        mFast.setEnabled(!on || mode != 0);
-        mFine.setEnabled(!on || mode != 1);
+        // The active mode greys out so the pair reads as a choice.
+        mStatic.setEnabled(!on || mode != MangaSettings.MODE_STATIC);
+        mSpatial.setEnabled(!on || mode != MangaSettings.MODE_SPATIAL);
         mStatus.setText(on
-                ? "已开启 · " + (mode == 1 ? "精细" : "流畅") + " · " + pct + "%"
+                ? "已开启 · " + (mode == MangaSettings.MODE_SPATIAL ? "空间立体" : "3D 静态")
+                        + " · " + pct + "%"
                 : "已关闭");
     }
 

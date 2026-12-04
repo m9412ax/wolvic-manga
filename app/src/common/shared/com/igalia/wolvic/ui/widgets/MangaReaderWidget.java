@@ -49,6 +49,7 @@ import com.igalia.wolvic.VRBrowserActivity;
 import com.igalia.wolvic.browser.SettingsStore;
 import com.igalia.wolvic.manga.MangaChapterSession;
 import com.igalia.wolvic.manga.Manga3DConverter;
+import com.igalia.wolvic.manga.Manga3DCutout;
 import com.igalia.wolvic.manga.Manga3DDepth;
 import com.igalia.wolvic.manga.MangaReadingState;
 import com.igalia.wolvic.manga.MangaSettings;
@@ -241,6 +242,8 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private boolean m3dWarned;
     private boolean mStereoGeomLogged;
     private int m3dDumps;
+    /** Number of cut-out masks written to disk, for diagnosing a bad cut. */
+    private int m3dMaskDumps;
     /** Direct parent of the page ImageView: the stereo pass paints right above
      *  it, because readerRoot's opaque background is a child that would
      *  otherwise cover anything drawn on the widget canvas itself. */
@@ -2592,13 +2595,18 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private Bitmap[] convert(Bitmap page, int w, int h, int mode,
                              float strength, float convergence, int index) {
         try {
-            final int key = index * 4 + (mode == 1 ? 1 : 0);
+            final boolean layered = mode == MangaSettings.MODE_STATIC;
+            // The cut-out is only as good as the mask, so it always runs the
+            // high resolution pass. The warp smears its own mistakes anyway
+            // and can afford the fast one.
+            final int depthMode = layered ? Manga3DDepth.MODE_FINE : Manga3DDepth.MODE_FAST;
+            final int key = index * 4 + depthMode;
             Manga3DDepth.Depth depth;
             synchronized (m3dDepthCache) {
                 depth = m3dDepthCache.get(key);
             }
             if (depth == null) {
-                depth = Manga3DDepth.estimate(getContext(), page, mode);
+                depth = Manga3DDepth.estimate(getContext(), page, depthMode);
                 if (depth == null) {
                     warn3dOnce();
                     return null;
@@ -2607,13 +2615,38 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
                     m3dDepthCache.put(key, depth);
                 }
             }
-            Bitmap[] eyes = Manga3DConverter.buildEyes(page, depth, w, h, strength, convergence);
-            diagnostic("3d page=" + index + " " + w + "x" + h + " mode=" + mode);
+            Bitmap[] eyes = null;
+            if (layered) {
+                eyes = Manga3DCutout.buildEyes(page, depth, w, h,
+                        strength, convergence, maskDumpFile(index));
+            }
+            if (eyes == null) {
+                // No separable subject (or a mask that came out unusable):
+                // a soft warp still beats dropping back to flat 2D.
+                eyes = Manga3DConverter.buildEyes(page, depth, w, h,
+                        strength, convergence);
+            }
+            diagnostic("3d page=" + index + " " + w + "x" + h + " mode=" + mode
+                    + (layered ? " depth=" + depthMode : ""));
             return eyes;
         } catch (Throwable t) {
             Log.w(TAG, "3D conversion failed for page " + index, t);
             return null;
         }
+    }
+
+    /** Hands out a file for the first few masks only; conversion runs on the
+     *  worker, so this is race-free enough for a diagnostic. */
+    private File maskDumpFile(int index) {
+        if (m3dMaskDumps >= 3) {
+            return null;
+        }
+        File dir = getContext().getExternalFilesDir(null);
+        if (dir == null) {
+            return null;
+        }
+        m3dMaskDumps++;
+        return new File(dir, "3d_mask_" + index + ".png");
     }
 
     private void warn3dOnce() {

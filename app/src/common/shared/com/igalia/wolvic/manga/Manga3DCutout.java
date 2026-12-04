@@ -1,0 +1,546 @@
+/* -*- Mode: Java; c-basic-offset: 4; tab-width: 4; indent-tabs-mode: nil; -*-
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+package com.igalia.wolvic.manga;
+
+import android.graphics.Bitmap;
+import android.util.Log;
+
+import java.io.File;
+import java.io.FileOutputStream;
+
+/**
+ * "3D 静态" mode: the subject is cut out of the page and floated in front of
+ * a separately rendered background.
+ *
+ * <p>This is deliberately <em>not</em> a depth-image warp. Every pixel of the
+ * subject is moved by the same amount, so the cutout is never resampled and
+ * never stretched: outlines stay exactly as drawn, text on the subject keeps
+ * its original pixels, and there is no "half a body" smear beside a
+ * silhouette. Only the two layers move relative to each other, which is what
+ * reads as a sheet of paper floating in front of the scenery.
+ *
+ * <p>What makes that possible is the mask: the depth map is thresholded at the
+ * dominant background plane, small specks are dropped, holes are closed, and
+ * the silhouette is feathered by a single pixel. The background layer is then
+ * inpainted underneath the subject by interpolating across each row, so that
+ * when the cutout slides aside the gap it leaves shows plausible scenery
+ * instead of the subject's own colour.
+ *
+ * <p>Whenever the mask is not trustworthy (a page that is nearly all subject,
+ * or nearly all background) the caller should fall back to
+ * {@link Manga3DConverter}: a bad cutout is far worse than a soft warp.
+ */
+public final class Manga3DCutout {
+
+    private static final String TAG = "Manga3D";
+
+    /** Subject parallax is slightly exaggerated: a punchy cut-out is the
+     *  point of this mode, and unlike a warp it cannot distort anything. */
+    private static final float GAIN_SUBJECT = 1.20f;
+
+    /** The background only drifts back a little; too much and the page looks
+     *  like two unrelated pictures. */
+    private static final float GAIN_BACKGROUND = 0.42f;
+
+    /** Depth above the background plane that counts as "not background". */
+    private static final float MASK_MARGIN = 0.085f;
+
+    /** Components smaller than this fraction of the page are noise. */
+    private static final float MIN_COMPONENT = 0.0025f;
+
+    private Manga3DCutout() {
+    }
+
+    /**
+     * @param source      flat page; scaled to {@code outW x outH}
+     * @param depth       inverse depth 0..1 from {@link Manga3DDepth}
+     * @param strength    peak parallax as a fraction of outW
+     * @param convergence depth that sits on the screen plane
+     * @param maskOut     optional file to receive the mask (diagnostics)
+     * @return {left, right}, or {@code null} when the page cannot be cut
+     */
+    public static Bitmap[] buildEyes(Bitmap source, Manga3DDepth.Depth depth,
+                                     int outW, int outH,
+                                     float strength, float convergence,
+                                     File maskOut) {
+        if (source == null || source.isRecycled() || depth == null
+                || depth.data == null || outW < 32 || outH < 32) {
+            return null;
+        }
+        final long start = System.currentTimeMillis();
+        final int n = outW * outH;
+        final int[] pixels = new int[n];
+        Bitmap scaled = source;
+        if (source.getWidth() != outW || source.getHeight() != outH) {
+            scaled = MangaImageDecoder.scaleFiltered(source, outW, outH);
+            if (scaled == null || scaled.isRecycled()) {
+                scaled = source;
+            }
+        }
+        scaled.getPixels(pixels, 0, outW, 0, 0, outW, outH);
+        if (scaled != source) {
+            scaled.recycle();
+        }
+
+        final float[] dep = resampleDepth(depth, outW, outH);
+        if (dep == null) {
+            return null;
+        }
+
+        // --- the background plane -------------------------------------------
+        // Its depth is the largest single peak of the histogram: on a photo or
+        // a manga panel that is the sky, the wall, the snow - whatever fills
+        // most of the frame and therefore also touches the border.
+        final int bins = 64;
+        final int[] hist = new int[bins];
+        for (int i = 0; i < n; i++) {
+            int b = (int) (dep[i] * (bins - 1) + 0.5f);
+            if (b < 0) {
+                b = 0;
+            } else if (b >= bins) {
+                b = bins - 1;
+            }
+            hist[b]++;
+        }
+        int peak = 0;
+        for (int i = 1; i < bins; i++) {
+            if (hist[i] > hist[peak]) {
+                peak = i;
+            }
+        }
+        // Refine the peak from the pixels that fall in it.
+        final float lo = (peak - 0.5f) / bins;
+        final float hi = (peak + 1.5f) / bins;
+        double sum = 0;
+        int count = 0;
+        for (int i = 0; i < n; i++) {
+            if (dep[i] >= lo && dep[i] < hi) {
+                sum += dep[i];
+                count++;
+            }
+        }
+        final float bgLevel = count > 0 ? (float) (sum / count) : peak / (float) bins;
+
+        // --- threshold ------------------------------------------------------
+        // Start a fixed margin above the background plane, then nudge it until
+        // the subject covers a believable part of the page. A page that is
+        // nearly all one plane simply cannot be cut, and the caller falls back.
+        float threshold = bgLevel + MASK_MARGIN;
+        byte[] mask = new byte[n];
+        for (int attempt = 0; attempt < 4; attempt++) {
+            int covered = fillMask(dep, mask, threshold);
+            final float fraction = covered / (float) n;
+            if (fraction < 0.02f) {
+                threshold -= 0.045f;
+            } else if (fraction > 0.86f) {
+                threshold += 0.05f;
+            } else {
+                break;
+            }
+            if (attempt == 3) {
+                Log.i(TAG, "cutout: no usable subject, fraction=" + fraction);
+                return null;
+            }
+        }
+        mask = cleanMask(mask, outW, outH);
+        if (mask == null) {
+            return null;
+        }
+        if (maskOut != null) {
+            dumpMask(mask, outW, outH, maskOut);
+        }
+
+        // Subject depth, used for the layer's own parallax.
+        float subjectSum = 0f;
+        int subjectCount = 0;
+        for (int i = 0; i < n; i++) {
+            if (mask[i] != 0) {
+                subjectSum += dep[i];
+                subjectCount++;
+            }
+        }
+        if (subjectCount == 0) {
+            return null;
+        }
+        final float subjectLevel = subjectSum / subjectCount;
+
+        // --- layers ---------------------------------------------------------
+        final byte[] alpha = feather(mask, outW, outH);
+        final int[] background = inpaint(pixels, mask, outW, outH);
+
+        // The subject is displaced as a whole, rounded to an integer so the
+        // cutout is copied - never resampled. One pixel of quantisation is
+        // invisible; bilinear filtering of a whole page of line art is not.
+        final float near = Math.max(0.12f, subjectLevel - convergence);
+        final float far = bgLevel - convergence;
+        final int dxFg = Math.round(near * strength * outW * GAIN_SUBJECT);
+        final int dxBgF = far * strength * outW * GAIN_BACKGROUND;
+
+        Bitmap left = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+        Bitmap right = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+        final int[] out = new int[n];
+        compose(out, pixels, background, alpha, outW, outH, dxFg, dxBgF);
+        left.setPixels(out, 0, outW, 0, 0, outW, outH);
+        compose(out, pixels, background, alpha, outW, outH, -dxFg, -dxBgF);
+        right.setPixels(out, 0, outW, 0, 0, outW, outH);
+
+        Log.i(TAG, "cutout " + outW + "x" + outH + " subject=" + subjectCount
+                + " px level=" + subjectLevel + " bg=" + bgLevel
+                + " dx=" + dxFg + "/" + dxBgF
+                + " in " + (System.currentTimeMillis() - start) + " ms");
+        return new Bitmap[]{left, right};
+    }
+
+    /** Bilinear depth resample to the eye size, clamped at the borders. */
+    private static float[] resampleDepth(Manga3DDepth.Depth depth, int w, int h) {
+        final int dw = depth.width;
+        final int dh = depth.height;
+        if (dw < 2 || dh < 2) {
+            return null;
+        }
+        final float[] src = depth.data;
+        final float[] out = new float[w * h];
+        final float sx = (dw - 1) / (float) Math.max(1, w - 1);
+        final float sy = (dh - 1) / (float) Math.max(1, h - 1);
+        for (int y = 0; y < h; y++) {
+            final float fy = y * sy;
+            int y0 = (int) fy;
+            if (y0 > dh - 2) {
+                y0 = dh - 2;
+            }
+            final int y1 = y0 + 1;
+            final float ty = Math.max(0f, Math.min(1f, fy - y0));
+            final int rowA = y0 * dw;
+            final int rowB = y1 * dw;
+            final int row = y * w;
+            for (int x = 0; x < w; x++) {
+                final float fx = x * sx;
+                int x0 = (int) fx;
+                if (x0 > dw - 2) {
+                    x0 = dw - 2;
+                }
+                final int x1 = x0 + 1;
+                final float tx = Math.max(0f, Math.min(1f, fx - x0));
+                final float a = src[rowA + x0] * (1 - tx) + src[rowA + x1] * tx;
+                final float b = src[rowB + x0] * (1 - tx) + src[rowB + x1] * tx;
+                out[row + x] = a * (1 - ty) + b * ty;
+            }
+        }
+        return out;
+    }
+
+    /** @return how many pixels the threshold selected. */
+    private static int fillMask(float[] dep, byte[] mask, float threshold) {
+        int covered = 0;
+        for (int i = 0; i < dep.length; i++) {
+            final boolean on = dep[i] > threshold;
+            mask[i] = (byte) (on ? 1 : 0);
+            if (on) {
+                covered++;
+            }
+        }
+        return covered;
+    }
+
+    /**
+     * Drops single-pixel specks, keeps the blobs that are worth cutting out,
+     * closes the holes inside them and returns the finished silhouette.
+     */
+    private static byte[] cleanMask(byte[] raw, int w, int h) {
+        final int n = w * h;
+        // 3x3 opening: an isolated depth spike must not survive as a floating
+        // crumb next to the real subject.
+        byte[] tmp = new byte[n];
+        for (int y = 1; y < h - 1; y++) {
+            final int row = y * w;
+            for (int x = 1; x < w - 1; x++) {
+                final int i = row + x;
+                tmp[i] = (raw[i] != 0 && raw[i - 1] != 0 && raw[i + 1] != 0
+                        && raw[i - w] != 0 && raw[i + w] != 0) ? (byte) 1 : (byte) 0;
+            }
+        }
+        for (int y = 1; y < h - 1; y++) {
+            final int row = y * w;
+            for (int x = 1; x < w - 1; x++) {
+                final int i = row + x;
+                raw[i] = (tmp[i] != 0 || tmp[i - 1] != 0 || tmp[i + 1] != 0
+                        || tmp[i - w] != 0 || tmp[i + w] != 0) ? (byte) 1 : (byte) 0;
+            }
+        }
+
+        // Connected components, largest first.
+        final int[] stack = new int[n];
+        final int[] label = new int[n];
+        int nextLabel = 0;
+        int maxArea = 0;
+        for (int i = 0; i < n; i++) {
+            if (raw[i] == 0 || label[i] != 0) {
+                continue;
+            }
+            nextLabel++;
+            int top = 0;
+            int area = 0;
+            stack[top++] = i;
+            label[i] = nextLabel;
+            while (top > 0) {
+                final int p = stack[--top];
+                area++;
+                final int px = p % w;
+                if (px > 0 && raw[p - 1] != 0 && label[p - 1] == 0) {
+                    label[p - 1] = nextLabel;
+                    stack[top++] = p - 1;
+                }
+                if (px < w - 1 && raw[p + 1] != 0 && label[p + 1] == 0) {
+                    label[p + 1] = nextLabel;
+                    stack[top++] = p + 1;
+                }
+                if (p >= w && raw[p - w] != 0 && label[p - w] == 0) {
+                    label[p - w] = nextLabel;
+                    stack[top++] = p - w;
+                }
+                if (p < n - w && raw[p + w] != 0 && label[p + w] == 0) {
+                    label[p + w] = nextLabel;
+                    stack[top++] = p + w;
+                }
+            }
+            if (area > maxArea) {
+                maxArea = area;
+            }
+        }
+        if (maxArea == 0) {
+            return null;
+        }
+        final int minArea = Math.max(64, (int) (MIN_COMPONENT * n));
+        final int[] area = new int[nextLabel + 1];
+        for (int i = 0; i < n; i++) {
+            if (label[i] != 0) {
+                area[label[i]]++;
+            }
+        }
+        int total = 0;
+        for (int i = 0; i < n; i++) {
+            final int l = label[i];
+            if (l == 0 || area[l] < minArea) {
+                raw[i] = 0;
+            } else {
+                total++;
+            }
+        }
+        if (total < 0.02f * n) {
+            return null;
+        }
+
+        // Close holes: everything the border cannot reach is inside the
+        // subject. A genuinely see-through silhouette (a very large enclosed
+        // background) is left alone rather than over-filled.
+        final byte[] reach = new byte[n];
+        int top = 0;
+        for (int x = 0; x < w; x++) {
+            if (raw[x] == 0 && reach[x] == 0) {
+                reach[x] = 1;
+                stack[top++] = x;
+            }
+            final int b = (h - 1) * w + x;
+            if (raw[b] == 0 && reach[b] == 0) {
+                reach[b] = 1;
+                stack[top++] = b;
+            }
+        }
+        for (int y = 0; y < h; y++) {
+            final int l = y * w;
+            if (raw[l] == 0 && reach[l] == 0) {
+                reach[l] = 1;
+                stack[top++] = l;
+            }
+            final int r = y * w + w - 1;
+            if (raw[r] == 0 && reach[r] == 0) {
+                reach[r] = 1;
+                stack[top++] = r;
+            }
+        }
+        while (top > 0) {
+            final int p = stack[--top];
+            final int px = p % w;
+            if (px > 0 && raw[p - 1] == 0 && reach[p - 1] == 0) {
+                reach[p - 1] = 1;
+                stack[top++] = p - 1;
+            }
+            if (px < w - 1 && raw[p + 1] == 0 && reach[p + 1] == 0) {
+                reach[p + 1] = 1;
+                stack[top++] = p + 1;
+            }
+            if (p >= w && raw[p - w] == 0 && reach[p - w] == 0) {
+                reach[p - w] = 1;
+                stack[top++] = p - w;
+            }
+            if (p < n - w && raw[p + w] == 0 && reach[p + w] == 0) {
+                reach[p + w] = 1;
+                stack[top++] = p + w;
+            }
+        }
+        int holes = 0;
+        for (int i = 0; i < n; i++) {
+            if (raw[i] == 0 && reach[i] == 0) {
+                holes++;
+            }
+        }
+        if (holes > 0 && holes < 0.10f * n) {
+            for (int i = 0; i < n; i++) {
+                if (raw[i] == 0 && reach[i] == 0) {
+                    raw[i] = 1;
+                }
+            }
+        }
+        return raw;
+    }
+
+    /** One 3x3 box pass: a half-pixel ramp inside and outside the silhouette,
+     *  which is all the anti-aliasing a cutout needs. */
+    private static byte[] feather(byte[] mask, int w, int h) {
+        final int n = w * h;
+        final byte[] out = new byte[n];
+        for (int y = 0; y < h; y++) {
+            final int row = y * w;
+            final int up = Math.max(0, y - 1) * w;
+            final int dn = Math.min(h - 1, y + 1) * w;
+            for (int x = 0; x < w; x++) {
+                final int l = Math.max(0, x - 1);
+                final int r = Math.min(w - 1, x + 1);
+                int sum = mask[row + l] + mask[row + x] + mask[row + r]
+                        + mask[up + l] + mask[up + x] + mask[up + r]
+                        + mask[dn + l] + mask[dn + x] + mask[dn + r];
+                out[row + x] = (byte) (sum * 255 / 9);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Fills the subject region with the background behind it, by interpolating
+     * between the nearest background pixel on each side of every row. The
+     * result only has to survive being revealed by a few pixels of parallax,
+     * and a smooth gradient reads far better there than edge replication.
+     */
+    private static int[] inpaint(int[] pixels, byte[] mask, int w, int h) {
+        final int[] out = new int[pixels.length];
+        System.arraycopy(pixels, 0, out, 0, pixels.length);
+        for (int y = 0; y < h; y++) {
+            final int row = y * w;
+            int x = 0;
+            while (x < w) {
+                if (mask[row + x] == 0) {
+                    x++;
+                    continue;
+                }
+                final int x0 = x;
+                while (x < w && mask[row + x] != 0) {
+                    x++;
+                }
+                final int x1 = x - 1;
+                final boolean hasL = x0 > 0;
+                final boolean hasR = x1 < w - 1;
+                final int cL = hasL ? out[row + x0 - 1] : 0;
+                final int cR = hasR ? out[row + x1 + 1] : 0;
+                final int span = x1 - x0 + 2;
+                for (int i = x0; i <= x1; i++) {
+                    if (hasL && hasR) {
+                        final float t = (i - x0 + 1) / (float) span;
+                        out[row + i] = lerpColor(cL, cR, t);
+                    } else if (hasL) {
+                        out[row + i] = cL;
+                    } else if (hasR) {
+                        out[row + i] = cR;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Mixes the displaced background with the rigidly displaced subject.
+     *
+     * @param dx   subject offset in pixels (integer: no resampling)
+     * @param dxBg background offset (fractional: it is soft anyway)
+     */
+    private static void compose(int[] out, int[] pixels, int[] background,
+                                byte[] alpha, int w, int h, int dx, float dxBg) {
+        for (int y = 0; y < h; y++) {
+            final int row = y * w;
+            for (int x = 0; x < w; x++) {
+                final int s = row + x;
+                // Background: sample with a fractional horizontal shift and
+                // clamp at the page border so nothing goes black.
+                float sx = x - dxBg;
+                if (sx < 0f) {
+                    sx = 0f;
+                } else if (sx > w - 1) {
+                    sx = w - 1;
+                }
+                final int bx = (int) sx;
+                final float bt = sx - bx;
+                final int c0 = background[row + bx];
+                final int bg = bt < 0.004f || bx >= w - 1 ? c0
+                        : lerpColor(c0, background[row + bx + 1], bt);
+
+                final int fx = x - dx;
+                int a = 0;
+                int fg = 0;
+                if (fx >= 0 && fx < w) {
+                    a = alpha[row + fx] & 0xFF;
+                    fg = pixels[row + fx];
+                }
+                if (a == 0) {
+                    out[s] = bg;
+                } else if (a == 255) {
+                    out[s] = fg;
+                } else {
+                    out[s] = lerpColor(bg, fg, a / 255f);
+                }
+            }
+        }
+    }
+
+    private static int lerpColor(int a, int b, float t) {
+        if (t <= 0f) {
+            return a;
+        }
+        if (t >= 1f) {
+            return b;
+        }
+        final int aa = a >>> 24;
+        final int ar = (a >> 16) & 0xFF;
+        final int ag = (a >> 8) & 0xFF;
+        final int ab = a & 0xFF;
+        final int ba = b >>> 24;
+        final int br = (b >> 16) & 0xFF;
+        final int bg = (b >> 8) & 0xFF;
+        final int bb = b & 0xFF;
+        final int ca = (int) (aa + (ba - aa) * t + 0.5f);
+        final int cr = (int) (ar + (br - ar) * t + 0.5f);
+        final int cg = (int) (ag + (bg - ag) * t + 0.5f);
+        final int cb = (int) (ab + (bb - ab) * t + 0.5f);
+        return (ca << 24) | (cr << 16) | (cg << 8) | cb;
+    }
+
+    /** Writes the silhouette as a black/white PNG, for diagnosing a bad cut. */
+    private static void dumpMask(byte[] mask, int w, int h, File file) {
+        try {
+            int[] px = new int[w * h];
+            for (int i = 0; i < px.length; i++) {
+                px[i] = mask[i] != 0 ? 0xFFFFFFFF : 0xFF000000;
+            }
+            Bitmap bm = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            bm.setPixels(px, 0, w, 0, 0, w, h);
+            try (FileOutputStream stream = new FileOutputStream(file)) {
+                bm.compress(Bitmap.CompressFormat.PNG, 88, stream);
+            }
+            bm.recycle();
+        } catch (Throwable t) {
+            Log.w(TAG, "mask dump failed", t);
+        }
+    }
+}

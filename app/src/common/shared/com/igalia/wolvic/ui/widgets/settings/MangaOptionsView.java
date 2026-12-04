@@ -182,9 +182,10 @@ public class MangaOptionsView extends SettingsView
 
         section("2D 转 3D 立体");
         switchRow("开启 2D 转 3D（左右眼立体）", MangaSettings.READER_3D_ENABLED);
-        radio("3D 深度质量", MangaSettings.READER_3D_MODE,
-                new String[]{"流畅（392 px，几乎即时）", "精细（518 px，边缘更准）"},
-                new int[]{0, 1});
+        radio("3D 立体模式", MangaSettings.READER_3D_MODE,
+                new String[]{"3D 静态（主体悬浮，边缘与文字无损）",
+                        "空间立体（整幅景深，边缘略柔）"},
+                new int[]{MangaSettings.MODE_STATIC, MangaSettings.MODE_SPATIAL});
         percentSlider("3D 强度（视差大小）", MangaSettings.READER_3D_STRENGTH, 10, 100);
         radio("3D 预读页数（当前页之后）", MangaSettings.READER_3D_PRELOAD,
                 new String[]{"不预读", "1 页", "2 页", "3 页"}, new int[]{0, 1, 2, 3});

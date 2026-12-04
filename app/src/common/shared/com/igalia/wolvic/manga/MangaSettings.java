@@ -75,8 +75,16 @@ public final class MangaSettings {
     /** 2D→3D stereo reading. Off by default: it costs one neural inference
      *  per page and needs the depth model in the APK. */
     public static final String READER_3D_ENABLED = "reader_3d_enabled";
-    /** Depth quality: 0 = fast (392 px, near instant), 1 = fine (518 px). */
+    /** Stereo mode: {@link #MODE_STATIC} cuts the subject out and floats it in
+     *  front of the background (crisp edges, crisp text); {@link #MODE_SPATIAL}
+     *  warps the whole picture by depth, which gives a continuous sense of
+     *  space at the cost of softer silhouettes. */
     public static final String READER_3D_MODE = "reader_3d_mode";
+
+    /** Subject cut out, background behind, edges and text untouched. */
+    public static final int MODE_STATIC = 0;
+    /** Whole-frame depth warp; the subject is not pulled out entirely. */
+    public static final int MODE_SPATIAL = 1;
     /** Peak parallax in percent (10..100). */
     public static final String READER_3D_STRENGTH = "reader_3d_strength";
     /** How many pages AHEAD to convert in the background, 0..3. Independent
