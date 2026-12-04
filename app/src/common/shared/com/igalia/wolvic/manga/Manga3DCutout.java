@@ -37,13 +37,20 @@ public final class Manga3DCutout {
 
     private static final String TAG = "Manga3D";
 
-    /** Subject parallax is slightly exaggerated: a punchy cut-out is the
-     *  point of this mode, and unlike a warp it cannot distort anything. */
-    private static final float GAIN_SUBJECT = 1.20f;
+    /**
+     * Subject parallax, relative to the warp mode's scale.
+     *
+     * <p>A warp spreads its disparity over the whole depth range, so 50 % is a
+     * gentle nudge; a cut-out puts the entire separation between two planes,
+     * and it only reads as "a sheet floating in front" once the disparity is
+     * around two degrees. 2.4 puts 50 % at that point on a page filling the
+     * view, and 100 % at a deliberately punchy three and a half.
+     */
+    private static final float GAIN_SUBJECT = 2.40f;
 
-    /** The background only drifts back a little; too much and the page looks
-     *  like two unrelated pictures. */
-    private static final float GAIN_BACKGROUND = 0.42f;
+    /** The background drifts back a little, just enough that the gap between
+     *  the two layers reads as distance rather than as an offset. */
+    private static final float GAIN_BACKGROUND = 1.00f;
 
     /** Depth above the background plane that counts as "not background". */
     private static final float MASK_MARGIN = 0.085f;
@@ -189,7 +196,11 @@ public final class Manga3DCutout {
         // invisible; bilinear filtering of a whole page of line art is not.
         final float near = Math.max(0.12f, subjectLevel - convergence);
         final float far = bgLevel - convergence;
-        final int dxFg = Math.round(near * strength * outW * GAIN_SUBJECT);
+        // Capped so an extreme setting cannot push the subject most of the
+        // way off the page: past ~6 % of the width the two eyes stop fusing.
+        final float fgPx = Math.min(0.062f * outW,
+                near * strength * outW * GAIN_SUBJECT);
+        final int dxFg = Math.round(fgPx);
         final float dxBgF = far * strength * outW * GAIN_BACKGROUND;
 
         Bitmap left = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
