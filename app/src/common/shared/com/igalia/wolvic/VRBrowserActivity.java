@@ -82,6 +82,7 @@ import com.igalia.wolvic.ui.widgets.AppServicesProvider;
 import com.igalia.wolvic.ui.widgets.HorizontalTabsBar;
 import com.igalia.wolvic.ui.widgets.KeyboardWidget;
 import com.igalia.wolvic.ui.widgets.MangaLibraryWidget;
+import com.igalia.wolvic.ui.widgets.Manga3DPanelWidget;
 import com.igalia.wolvic.ui.widgets.MangaReaderWidget;
 import com.igalia.wolvic.ui.widgets.NavigationBarWidget;
 import com.igalia.wolvic.ui.widgets.OverlayContentWidget;
@@ -251,6 +252,9 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
     };
     private MangaReaderWidget mMangaReader;
     private MangaLibraryWidget.MangaDragBarWidget mMangaDragBar;
+    /** Floating 2D->3D panel; a separate quad because the reader surface is
+     *  cropped per eye while stereo is on (see Manga3DPanelWidget). */
+    private Manga3DPanelWidget mManga3DPanel;
     /** Handle of the manga surface the tray is currently parented to; -1 when
      *  the tray is attached to the browser window. */
     private int mMangaTrayParentHandle = -1;
@@ -2557,6 +2561,11 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
         if (mMangaReader != null) {
             mMangaReader.setVisible(mMangaUiMode == UI_READER && !dialogOpen);
         }
+        if (mManga3DPanel != null
+                && (mMangaUiMode != UI_READER || dialogOpen)) {
+            // The panel is parented to the reader; it may not outlive it.
+            mManga3DPanel.close();
+        }
         Log.i("MangaMode", "mode=" + mMangaUiMode + " page=" + mMangaPage
                 + " browserVisible=" + browserMode + " dialog=" + dialogOpen);
     }
@@ -2581,6 +2590,11 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
         mTray.onMangaParentResized(deltaParentY, deltaParentZ);
         if (mMangaDragBar != null) {
             mMangaDragBar.onMangaParentResized(deltaParentY, deltaParentZ);
+        }
+        if (mManga3DPanel != null && mManga3DPanel.isOpen() && mMangaReader != null) {
+            // Keep it where it was relative to the page: the canvas grew but
+            // the panel must not scale with it.
+            mManga3DPanel.reposition();
         }
     }
 
@@ -2759,7 +2773,10 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
                 // the on/off switch, the quality pair and the parallax
                 // percentage, so none of it needs a trip to Settings.
                 if (mMangaReader != null) {
-                    mMangaReader.toggle3dPanel();
+                    if (mManga3DPanel == null) {
+                        mManga3DPanel = new Manga3DPanelWidget(this);
+                    }
+                    mManga3DPanel.toggle(mMangaReader);
                 }
                 break;
             case "READER_AUTO":

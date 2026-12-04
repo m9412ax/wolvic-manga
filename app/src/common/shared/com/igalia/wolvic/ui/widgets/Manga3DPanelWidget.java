@@ -1,0 +1,228 @@
+/* -*- Mode: Java; c-basic-offset: 4; tab-width: 4; indent-tabs-mode: nil; -*-
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+package com.igalia.wolvic.ui.widgets;
+
+import android.content.Context;
+import android.view.LayoutInflater;
+import android.view.View;
+import android.widget.Button;
+import android.widget.TextView;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
+import com.igalia.wolvic.R;
+import com.igalia.wolvic.manga.MangaPanelScale;
+import com.igalia.wolvic.manga.MangaSettings;
+
+/**
+ * The 2D-to-3D control panel.
+ *
+ * <p>It has to be its own widget. While stereo is on, the reader surface is
+ * cropped in half per eye (left half to the left eye, right half to the right),
+ * so a panel drawn inside that surface would be torn down the middle - the left
+ * eye sees its right half stretched across the page, the right eye its left
+ * half - and every button would be drawn somewhere else than where it is hit.
+ * On a separate quad the buttons stay where they are painted and remain
+ * clickable while the page is being viewed in 3D.
+ *
+ * <p>It is parented to the reader, so moving or zooming the reader carries it
+ * along, and it sits a few centimetres in front of the page so it is never
+ * z-fought by the surface behind it.
+ */
+public class Manga3DPanelWidget extends UIWidget {
+
+    private static final String TAG = "Manga3D";
+
+    /** Distance in front of the reader's plane, in placement units (1/360 m). */
+    private static final float PANEL_Z = -35f;
+
+    private MangaSettings mSettings;
+    private MangaReaderWidget mReader;
+    private boolean mAdded;
+
+    private TextView mStatus;
+    private TextView mStrength;
+    private Button mToggle;
+    private Button mFast;
+    private Button mFine;
+    private Button mMinus;
+    private Button mPlus;
+
+    public Manga3DPanelWidget(Context aContext) {
+        super(aContext);
+        mSettings = MangaSettings.get(aContext);
+        buildView();
+    }
+
+    private void buildView() {
+        setBackgroundColor(0x00000000);
+        LayoutInflater.from(getContext()).inflate(R.layout.manga_3d_panel, this, true);
+
+        mStatus = findViewById(R.id.threeDStatus);
+        mStrength = findViewById(R.id.threeDStrength);
+        mToggle = findViewById(R.id.threeDToggle);
+        mFast = findViewById(R.id.threeDFast);
+        mFine = findViewById(R.id.threeDFine);
+        mMinus = findViewById(R.id.threeDMinus);
+        mPlus = findViewById(R.id.threeDPlus);
+        View close = findViewById(R.id.threeDClose);
+
+        // Swallow taps on the card so a stray press never reaches the page.
+        View card = findViewById(R.id.threeDCard);
+        if (card != null) {
+            card.setOnClickListener(v -> { });
+        }
+        mToggle.setOnClickListener(v -> {
+            mSettings.put(MangaSettings.READER_3D_ENABLED,
+                    !mSettings.bool(MangaSettings.READER_3D_ENABLED));
+            applyChange();
+        });
+        mFast.setOnClickListener(v -> setMode(0));
+        mFine.setOnClickListener(v -> setMode(1));
+        mMinus.setOnClickListener(v -> stepStrength(-5));
+        mPlus.setOnClickListener(v -> stepStrength(5));
+        close.setOnClickListener(v -> close());
+    }
+
+    private void setMode(int aMode) {
+        if (mSettings.integer(MangaSettings.READER_3D_MODE) != aMode) {
+            mSettings.put(MangaSettings.READER_3D_MODE, aMode);
+            applyChange();
+        }
+    }
+
+    private void stepStrength(int aDelta) {
+        int next = mSettings.integer(MangaSettings.READER_3D_STRENGTH) + aDelta;
+        next = Math.max(10, Math.min(100, next));
+        mSettings.put(MangaSettings.READER_3D_STRENGTH, next);
+        applyChange();
+    }
+
+    private void applyChange() {
+        refresh();
+        if (mReader != null) {
+            mReader.on3dPrefsChanged();
+        }
+    }
+
+    /** Mirrors the three preferences into the labels and the button states. */
+    private void refresh() {
+        final boolean on = mSettings.bool(MangaSettings.READER_3D_ENABLED);
+        final int mode = mSettings.integer(MangaSettings.READER_3D_MODE);
+        final int pct = mSettings.integer(MangaSettings.READER_3D_STRENGTH);
+        mToggle.setText(on ? "关闭 3D" : "开启 3D");
+        mStrength.setText(pct + "%");
+        // The active quality greys out so the pair reads as a choice.
+        mFast.setEnabled(!on || mode != 0);
+        mFine.setEnabled(!on || mode != 1);
+        mStatus.setText(on
+                ? "已开启 · " + (mode == 1 ? "精细" : "流畅") + " · " + pct + "%"
+                : "已关闭");
+    }
+
+    /** Tray button entry point: first press opens, second press closes. */
+    public void toggle(@NonNull MangaReaderWidget aReader) {
+        if (mReader == aReader && getPlacement().visible) {
+            close();
+        } else {
+            open(aReader);
+        }
+    }
+
+    public void open(@NonNull MangaReaderWidget aReader) {
+        mReader = aReader;
+        refresh();
+        attachTo(aReader);
+    }
+
+    public void close() {
+        WidgetPlacement p = getPlacement();
+        if (!p.visible) {
+            return;
+        }
+        p.visible = false;
+        if (mAdded && mWidgetManager != null) {
+            mWidgetManager.updateWidget(this);
+        }
+    }
+
+    /** Drops the panel without forgetting the reader, used when the reader
+     *  itself is going away. */
+    public void detach() {
+        close();
+        mReader = null;
+    }
+
+    public boolean isOpen() {
+        return getPlacement().visible;
+    }
+
+    /** Re-applies the offset after the reader surface grew or shrank. */
+    public void reposition() {
+        if (mReader != null && getPlacement().visible) {
+            attachTo(mReader);
+        }
+    }
+
+    @Nullable
+    public MangaReaderWidget getReader() {
+        return mReader;
+    }
+
+    /** Re-parents the panel under the reader and places it over the lower half
+     *  of the page, a few centimetres in front of the stereo surface. */
+    private void attachTo(MangaReaderWidget aReader) {
+        WidgetPlacement t = aReader.getPlacement();
+        WidgetPlacement p = getPlacement();
+        float readerWorldHeight = t.worldWidth
+                * ((float) t.height / (float) Math.max(1, t.width)) * 360.0f;
+
+        p.parentHandle = aReader.getHandle();
+        p.parentAnchorX = 0.5f;
+        p.parentAnchorY = 0.5f;
+        p.translationX = 0f;
+        // Centre of the panel a quarter of the reader's height below its own
+        // centre: the upper part of the picture stays visible while adjusting.
+        p.translationY = -readerWorldHeight * 0.22f;
+        p.translationZ = PANEL_Z;
+        p.visible = true;
+
+        if (!mAdded) {
+            mAdded = true;
+            mWidgetManager.addWidget(this);
+        } else {
+            mWidgetManager.updateWidget(this);
+        }
+    }
+
+    @Override
+    protected void initializeWidgetPlacement(WidgetPlacement aPlacement) {
+        aPlacement.width = dp(560);
+        aPlacement.height = dp(700);
+        aPlacement.worldWidth = 0.78f;
+        aPlacement.anchorX = 0.5f;
+        aPlacement.anchorY = 0.5f;
+        aPlacement.parentAnchorX = 0.5f;
+        aPlacement.parentAnchorY = 0.5f;
+        aPlacement.parentHandle = -1;
+        aPlacement.translationX = 0f;
+        aPlacement.translationY = 0f;
+        aPlacement.translationZ = 0f;
+        aPlacement.cylinder = false;
+        aPlacement.visible = false;
+        // Text on a plain quad is filtered from a rebuilt mip chain; a
+        // composition layer with a footprint-matched texture stays sharp (see
+        // MangaPanelScale for the reasoning).
+        aPlacement.layer = true;
+        aPlacement.mipmap = false;
+        aPlacement.textureScale = MangaPanelScale.textureScale(getContext(), aPlacement);
+    }
+
+    private int dp(int aValue) {
+        return (int) (aValue * getResources().getDisplayMetrics().density + 0.5f);
+    }
+}

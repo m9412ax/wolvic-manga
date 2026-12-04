@@ -213,6 +213,8 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private volatile int m3dToken;
     /** True while the widget's composition layer is split per eye. */
     private boolean mStereoLayerOn;
+    /** True while a dialog forced the page back to 2D; stereo resumes on close. */
+    private boolean mStereoPaused;
     /** Eye images currently on screen (null = plain 2D). */
     private Bitmap[] m3dEyes;
     /** True while dispatchDraw paints two half-width passes. */
@@ -235,15 +237,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private boolean mWidgetDumped;
     /** Throttles the continuous-mode stereo refresh to once per ~8 frames. */
     private long mLastStrip3dAt;
-    /** Tray-opened panel: switch, quality pair and parallax percentage. */
-    private LinearLayout m3dPanel;
-    private TextView m3dStatus;
-    private Button m3dToggle;
-    private Button m3dFast;
-    private Button m3dFine;
-    private Button m3dMinus;
-    private Button m3dPlus;
-    private TextView m3dStrengthLabel;
+
     private volatile boolean mDestroyed;
     private boolean mVideoCompleted;
 
@@ -493,27 +487,6 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         mGotoInput = findViewById(R.id.gotoInput);
         mStripView = findViewById(R.id.stripView);
         mReaderDragBar = findViewById(R.id.readerDragBar);
-        m3dPanel = findViewById(R.id.threeDPanel);
-        m3dStatus = findViewById(R.id.threeDStatus);
-        m3dToggle = findViewById(R.id.threeDToggle);
-        m3dFast = findViewById(R.id.threeDFast);
-        m3dFine = findViewById(R.id.threeDFine);
-        m3dMinus = findViewById(R.id.threeDMinus);
-        m3dPlus = findViewById(R.id.threeDPlus);
-        m3dStrengthLabel = findViewById(R.id.threeDStrength);
-        if (m3dPanel != null) {
-            // Swallow taps so pressing the panel never turns the page behind it.
-            m3dPanel.setOnClickListener(v -> { });
-            m3dToggle.setOnClickListener(v -> toggle3dEnabled());
-            m3dFast.setOnClickListener(v -> set3dMode(0));
-            m3dFine.setOnClickListener(v -> set3dMode(1));
-            m3dMinus.setOnClickListener(v -> step3dStrength(-5));
-            m3dPlus.setOnClickListener(v -> step3dStrength(5));
-            Button close = findViewById(R.id.threeDClose);
-            if (close != null) {
-                close.setOnClickListener(v -> hide3dPanel());
-            }
-        }
 
         mPageImage.setScaleType(ImageView.ScaleType.MATRIX);
         mPageImage.addOnLayoutChangeListener(
@@ -697,7 +670,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         Button confirm = findViewById(R.id.gotoConfirm);
         Button cancel = findViewById(R.id.gotoCancel);
         confirm.setOnClickListener(v -> confirmGoto());
-        cancel.setOnClickListener(v -> mGotoDialog.setVisibility(GONE));
+        cancel.setOnClickListener(v -> hideGotoDialog());
 
         applyDisplaySettings();
         // Restore the persisted canvas/window size once the widget is live.
@@ -2019,7 +1992,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         mTiledPage = false;
         applyDisplaySettings();
         mPageCounter.setText(counterText());
-        mGotoDialog.setVisibility(GONE);
+        hideGotoDialog();
         notifyTrayProgress();
         preloadNext();
 
@@ -2302,75 +2275,16 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
 
     // ------------------------------------------------------ 3D panel (tray)
 
-    /** Tray cube button: opens the panel the reader controls 3D from. */
-    public void toggle3dPanel() {
-        if (m3dPanel == null) {
-            return;
-        }
-        if (m3dPanel.getVisibility() == View.VISIBLE) {
-            m3dPanel.setVisibility(View.GONE);
-            return;
-        }
-        // Pick up anything changed in Settings while the panel was closed.
-        reload3dSettings();
-        refresh3dPanel();
-        m3dPanel.setVisibility(View.VISIBLE);
-    }
-
-    public void hide3dPanel() {
-        if (m3dPanel != null) {
-            m3dPanel.setVisibility(View.GONE);
-        }
-    }
-
-    private void refresh3dPanel() {
-        if (m3dPanel == null || mSettings == null) {
-            return;
-        }
-        final int pct = mSettings.integer(MangaSettings.READER_3D_STRENGTH);
-        if (m3dToggle != null) {
-            m3dToggle.setText(m3dEnabled ? "关闭 3D" : "开启 3D");
-        }
-        if (m3dStrengthLabel != null) {
-            m3dStrengthLabel.setText(pct + "%");
-        }
-        if (m3dFast != null) {
-            // The active quality greys out so the pair reads as a choice.
-            m3dFast.setEnabled(!m3dEnabled || m3dMode != 0);
-            m3dFine.setEnabled(!m3dEnabled || m3dMode != 1);
-        }
-        if (m3dStatus != null) {
-            m3dStatus.setText(m3dEnabled
-                    ? "已开启 · " + (m3dMode == 1 ? "精细" : "流畅") + " · " + pct + "%"
-                    : "已关闭");
-        }
-    }
-
-    private void toggle3dEnabled() {
-        mSettings.put(MangaSettings.READER_3D_ENABLED,
-                !mSettings.bool(MangaSettings.READER_3D_ENABLED));
-        apply3dPanelChange();
-    }
-
-    private void set3dMode(int mode) {
-        mSettings.put(MangaSettings.READER_3D_MODE, mode == 1 ? 1 : 0);
-        apply3dPanelChange();
-    }
-
-    private void step3dStrength(int delta) {
-        final int next = Math.max(10, Math.min(100,
-                mSettings.integer(MangaSettings.READER_3D_STRENGTH) + delta));
-        mSettings.put(MangaSettings.READER_3D_STRENGTH, next);
-        apply3dPanelChange();
-    }
-
-    /** Re-reads the three preferences and repaints with the new parameters. */
-    private void apply3dPanelChange() {
+    /**
+     * Called by the floating panel ({@link Manga3DPanelWidget}) after it wrote
+     * a preference. Re-reads the values and, when they really changed, throws
+     * the converted pairs away and converts the page again.
+     */
+    public void on3dPrefsChanged() {
         final boolean was = m3dEnabled;
         final int oldMode = m3dMode;
         final float oldStrength = m3dStrength;
         reload3dSettings();
-        refresh3dPanel();
         if (!m3dEnabled) {
             dropStereoCache();
             clearStereoVisual();
@@ -2455,6 +2369,34 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         mStereoLayerOn = enabled;
         if (mWidgetManager != null) {
             mWidgetManager.setWidgetStereo(this, enabled);
+        }
+        applyStereoChrome(enabled);
+    }
+
+    /**
+     * A split surface cannot show a single overlay: the compositor hands the
+     * left half of the texture to the left eye and the right half to the right
+     * one, so anything centred on the page is cut in two at the seam and its
+     * hit area no longer matches what is drawn. Overlays are therefore hidden
+     * for as long as stereo is on; the parts that must stay reachable (the 3D
+     * panel, page jump) live in their own widgets or drop back to 2D first.
+     */
+    private void applyStereoChrome(boolean stereo) {
+        if (stereo) {
+            View[] chrome = {mPageCounter, mHint, mLoadingOverlay, mGotoDialog};
+            for (View view : chrome) {
+                if (view != null) {
+                    view.setVisibility(GONE);
+                }
+            }
+            return;
+        }
+        // Only the counter has a lasting "should be visible" state; the hint,
+        // the loading overlay and the jump dialog are transient and their own
+        // callers decide when to bring them back.
+        if (mPageCounter != null) {
+            mPageCounter.setVisibility(mSettings.bool(MangaSettings.READER_SHOW_PAGE_NUMBER)
+                    ? VISIBLE : GONE);
         }
     }
 
@@ -2584,7 +2526,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         setStereoLayer(true);
         invalidate();
         if (!mWidgetDumped) {
-            postDelayed(this::dumpWidgetOnce, 500);
+            postDelayed(this::dumpCompositeOnce, 700);
         }
     }
 
@@ -2865,14 +2807,16 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         super.dispatchDraw(canvas);
     }
 
-    /** Renders this widget into a bitmap so the texture content can be checked
-     *  without the headset (diagnostic only, once per reader). */
-    private void dumpWidgetOnce() {
-        if (mWidgetDumped || mDestroyed) {
+    /** Renders the stereo painter into a bitmap so the texture halves can be
+     *  checked without the headset: the left half must be the left eye and the
+     *  right half the right one, each squeezed to half width (diagnostic only,
+     *  once per reader). */
+    private void dumpCompositeOnce() {
+        if (mWidgetDumped || mDestroyed || mStereoView == null) {
             return;
         }
-        final int w = getWidth();
-        final int h = getHeight();
+        final int w = mStereoView.getWidth();
+        final int h = mStereoView.getHeight();
         if (w < 8 || h < 8) {
             return;
         }
@@ -2887,15 +2831,16 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
                     Math.max(2, (int) (h * k)), Bitmap.Config.ARGB_8888);
             Canvas canvas = new Canvas(bm);
             canvas.scale(k, k);
-            draw(canvas);
-            File out = new File(dir, "3d_widget.png");
+            mStereoView.draw(canvas);
+            File out = new File(dir, "3d_composite.png");
             try (java.io.FileOutputStream stream = new java.io.FileOutputStream(out)) {
                 bm.compress(Bitmap.CompressFormat.PNG, 92, stream);
             }
             bm.recycle();
-            Log.i(TAG, "widget dump " + out.getAbsolutePath());
+            Log.i(TAG, "composite dump " + out.getAbsolutePath()
+                    + " " + w + "x" + h + " offset=" + m3dOffset[0] + "," + m3dOffset[1]);
         } catch (Throwable t) {
-            Log.w(TAG, "widget dump failed", t);
+            Log.w(TAG, "composite dump failed", t);
         }
     }
 
@@ -3878,7 +3823,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         }
         if (mPageCounter != null) {
             mPageCounter.setVisibility(mSettings.bool(MangaSettings.READER_SHOW_PAGE_NUMBER)
-                    ? VISIBLE : GONE);
+                    && !mStereoLayerOn ? VISIBLE : GONE);
         }
         // READER_RENDER_SCALE may have changed: re-evaluate the resample.
         applyImageTransform();
@@ -3900,7 +3845,6 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             } else if (!m3dEnabled && isContinuous()) {
                 refreshStrip3d();
             }
-            refresh3dPanel();
         }
     }
 
@@ -4563,6 +4507,12 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         if (mPages.isEmpty()) {
             return;
         }
+        // The dialog is a normal overlay and would be cut in half by the stereo
+        // seam, so step out of 3D for as long as it is open.
+        if (mStereoLayerOn) {
+            mStereoPaused = true;
+            clearStereoVisual();
+        }
         mGotoDialog.setVisibility(VISIBLE);
         mGotoInput.setText(String.valueOf(currentRemoteIndex() + 1));
         mGotoInput.setHint("1 - " + pageTotal());
@@ -4570,11 +4520,25 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         mGotoInput.selectAll();
     }
 
+    /** Closes the jump dialog and restores the stereo view it stepped out of. */
+    private void hideGotoDialog() {
+        if (mGotoDialog != null) {
+            mGotoDialog.setVisibility(GONE);
+        }
+        if (!mStereoPaused) {
+            return;
+        }
+        mStereoPaused = false;
+        if (m3dEnabled && mCurrent != null && !mCurrent.isRecycled()) {
+            schedule3dForCurrent(mCurrent);
+        }
+    }
+
     private void confirmGoto() {
         try {
             int page = Integer.parseInt(mGotoInput.getText().toString().trim());
             if (page >= 1 && page <= pageTotal()) {
-                mGotoDialog.setVisibility(GONE);
+                hideGotoDialog();
                 restartPrefetchFrom(page - 1);
                 if (mChapterProvider != null) {
                     requestRemotePage(page - 1);
@@ -4609,7 +4573,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             // reset to "shown" immediately - the setting was never written.
             final boolean show = mPageCounter.getVisibility() != VISIBLE;
             mSettings.put(MangaSettings.READER_SHOW_PAGE_NUMBER, show);
-            mPageCounter.setVisibility(show ? VISIBLE : GONE);
+            mPageCounter.setVisibility(show && !mStereoLayerOn ? VISIBLE : GONE);
             showHint(show ? "显示页码（点中间可隐藏）" : "已隐藏页码（点中间可显示）");
         }
     }
@@ -5411,7 +5375,9 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             }
         }
         mLoadingSpeed.setText(overall + speed);
-        mLoadingOverlay.setVisibility(VISIBLE);
+        if (!mStereoLayerOn) {
+            mLoadingOverlay.setVisibility(VISIBLE);
+        }
     }
 
     private void hideLoading() {
@@ -5547,7 +5513,11 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             return;
         }
         mHint.setText(message);
-        mHint.setVisibility(VISIBLE);
+        // A centred toast would be sliced in half at the stereo seam; the 3D
+        // panel carries its own status line while stereo is on.
+        if (!mStereoLayerOn) {
+            mHint.setVisibility(VISIBLE);
+        }
         mMainHandler.removeCallbacks(mHideHint);
         mMainHandler.postDelayed(mHideHint, 1800);
     }
