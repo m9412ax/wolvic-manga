@@ -1668,11 +1668,15 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
                 error = e.getMessage();
                 Log.w(TAG, "deleteChapter failed: " + error);
             }
-            if (key != null) {
-                MangaReadingState.get(getContext()).forget(key);
-            }
-            if (target != null) {
-                MangaReadingState.get(getContext()).forgetPrefix(target.getAbsolutePath());
+            // Bury the marks only when the chapter is really gone: a delete is
+            // a tombstone now, and a tombstone cannot be taken back.
+            if (error == null) {
+                if (key != null) {
+                    MangaReadingState.get(getContext()).forget(key);
+                }
+                if (target != null) {
+                    MangaReadingState.get(getContext()).forgetPrefix(target.getAbsolutePath());
+                }
             }
             final String failed = error;
             mMainHandler.post(() -> {

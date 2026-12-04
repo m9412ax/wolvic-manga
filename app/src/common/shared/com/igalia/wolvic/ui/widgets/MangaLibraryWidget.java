@@ -2034,11 +2034,20 @@ public class MangaLibraryWidget extends UIWidget {
                 final String key = item.remoteKey != null
                         ? item.remoteKey : (item.folder == null ? "" : item.folder.getAbsolutePath());
                 if (item.remoteKey == null) {
-                    if (item.folder != null && item.folder.isDirectory()
-                            && deleteRecursiveLocal(item.folder)) {
-                        deleted++;
+                    if (item.folder != null) {
+                        boolean removed = false;
+                        if (item.folder.isDirectory() && deleteRecursiveLocal(item.folder)) {
+                            deleted++;
+                            removed = true;
+                        }
+                        // Only bury the progress when the files are really
+                        // gone. A failed delete used to forget the marks too,
+                        // and now that a forget is a tombstone they would not
+                        // even come back from the other device.
+                        if (removed || !item.folder.exists()) {
+                            state.forgetPrefix(item.folder.getAbsolutePath());
+                        }
                     }
-                    state.forgetPrefix(item.folder == null ? "" : item.folder.getAbsolutePath());
                 } else if (item.remoteKey.startsWith(SHELF_SMB)) {
                     String rel = smbRelFromShelfKey(item.remoteKey);
                     if (rel == null) {
@@ -4657,8 +4666,10 @@ public class MangaLibraryWidget extends UIWidget {
                     for (MangaFileBrowser.Entry entry : entries) {
                         if (deleteRecursiveLocal(new File(entry.path))) {
                             done++;
+                            // File gone -> bury the marks; a failed delete
+                            // keeps them (a tombstone could not be undone).
+                            MangaReadingState.get(context).forgetPrefix(entry.path);
                         }
-                        MangaReadingState.get(context).forgetPrefix(entry.path);
                     }
                 } else if (page == MangaPage.SMB) {
                     List<String> paths = new ArrayList<>();
