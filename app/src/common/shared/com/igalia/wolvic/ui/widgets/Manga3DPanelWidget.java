@@ -39,16 +39,17 @@ public class Manga3DPanelWidget extends UIWidget {
     private static final String TAG = "Manga3D";
 
     /** How far in front of the page plane the panel floats, in placement units
-     *  (1/360 m). Far enough that the pointer reaches it before the page, close
-     *  enough that it looks comfortably large. */
-    private static final float FORWARD_UNITS = 300f;
+     *  (1/360 m). 1.44 m in front of a page that sits ~3.9 m away puts the
+     *  panel at about the distance of the control bar, which is where sizes and
+     *  text sizes have to be compared to be comfortable. */
+    private static final float FORWARD_UNITS = 520f;
 
-    /** Panel width as a fraction of the reader's width: the page is a couple of
-     *  metres across, so a fixed 0.78 m panel looked like a postage stamp and
-     *  its buttons were impossible to aim at. */
-    private static final float WIDTH_RATIO = 0.58f;
-    private static final float MIN_WIDTH = 1.25f;
-    private static final float MAX_WIDTH = 1.60f;
+    /** Panel width as a fraction of the reader's width. The page is a couple of
+     *  metres across; anything below ~0.8 of it reads as a small dialog floating
+     *  in the middle of the artwork and is uncomfortable to aim at. */
+    private static final float WIDTH_RATIO = 0.90f;
+    private static final float MIN_WIDTH = 1.90f;
+    private static final float MAX_WIDTH = 2.30f;
 
     /**
      * Texture width in pixels.
@@ -59,11 +60,22 @@ public class Manga3DPanelWidget extends UIWidget {
      * layer and the panel shows as a black rectangle ("Widget not found" in the
      * log afterwards).
      *
-     * <p>1400 px across a 1.3 m panel is roughly the same texel density the
-     * reader itself uses, and it is over twice the pixels the panel actually
-     * covers in the eye, so it stays sharp without the enormous buffer.
+     * <p>1900 px across a 2.15 m panel is about twice the pixels the panel
+     * actually covers in the eye, so the text stays sharp without asking for a
+     * buffer the compositor cannot allocate.
      */
-    private static final float TEXTURE_TARGET_PX = 1400f;
+    private static final float TEXTURE_TARGET_PX = 1900f;
+
+    /**
+     * {@code WidgetPlacement.width} is in dp, not in pixels: the view is laid
+     * out at {@code width * density} and the layout XML is inflated with the
+     * same density. Handing it a value that has already been multiplied by the
+     * density makes the panel's content 3.5x smaller than the panel itself -
+     * which is what "there is something there but it is far too small" looked
+     * like on this device.
+     */
+    private static final int PANEL_DP_WIDTH = 900;
+    private static final int PANEL_DP_HEIGHT = 600;
 
     private MangaSettings mSettings;
     private MangaReaderWidget mReader;
@@ -108,8 +120,9 @@ public class Manga3DPanelWidget extends UIWidget {
         });
         mFast.setOnClickListener(v -> setMode(0));
         mFine.setOnClickListener(v -> setMode(1));
-        mMinus.setOnClickListener(v -> stepStrength(-5));
-        mPlus.setOnClickListener(v -> stepStrength(5));
+        // Ten-percent steps: five was too fine to see across the parallax range.
+        mMinus.setOnClickListener(v -> stepStrength(-10));
+        mPlus.setOnClickListener(v -> stepStrength(10));
         close.setOnClickListener(v -> close());
     }
 
@@ -216,7 +229,7 @@ public class Manga3DPanelWidget extends UIWidget {
         // Derive the texture from the physical size instead of the display DPI:
         // see TEXTURE_TARGET_PX for what the default does to this panel.
         final float viewPx = p.width * Math.max(0.5f, p.density);
-        p.textureScale = Math.max(0.3f, Math.min(1.5f, TEXTURE_TARGET_PX / viewPx));
+        p.textureScale = Math.max(0.1f, Math.min(1.5f, TEXTURE_TARGET_PX / viewPx));
 
         // Absolute placement: the reader is a top-level widget too, so its
         // translation is already a world position.
@@ -241,9 +254,9 @@ public class Manga3DPanelWidget extends UIWidget {
 
     @Override
     protected void initializeWidgetPlacement(WidgetPlacement aPlacement) {
-        aPlacement.width = dp(700);
-        aPlacement.height = dp(900);
-        aPlacement.worldWidth = 1.30f;
+        aPlacement.width = PANEL_DP_WIDTH;
+        aPlacement.height = PANEL_DP_HEIGHT;
+        aPlacement.worldWidth = 2.15f;
         aPlacement.anchorX = 0.5f;
         aPlacement.anchorY = 0.5f;
         aPlacement.parentAnchorX = 0.5f;
@@ -262,10 +275,7 @@ public class Manga3DPanelWidget extends UIWidget {
         aPlacement.mipmap = false;
         final float viewPx = aPlacement.width * Math.max(0.5f, aPlacement.density);
         aPlacement.textureScale =
-                Math.max(0.3f, Math.min(1.5f, TEXTURE_TARGET_PX / viewPx));
+                Math.max(0.1f, Math.min(1.5f, TEXTURE_TARGET_PX / viewPx));
     }
 
-    private int dp(int aValue) {
-        return (int) (aValue * getResources().getDisplayMetrics().density + 0.5f);
-    }
 }

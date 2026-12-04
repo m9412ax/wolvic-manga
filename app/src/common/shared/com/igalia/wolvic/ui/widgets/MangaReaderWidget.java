@@ -98,6 +98,10 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
      *  fall back to a sampled single bitmap so the page still opens. */
     private static final long MAX_TILED_BYTES = 400L * 1024 * 1024;
     private static final int MAX_TILES = 8;
+    /** Layer oversampling used while stereo is on. The composition layer is cut
+     *  in half per eye, so a footprint-matched texture would leave each eye with
+     *  half the pixels 2D gets; doubling it restores a 1:1 blit. */
+    private static final float STEREO_TEXTURE_MULT = 2.0f;
 
     private MangaSettings mSettings;
     private FrameLayout mRootView;
@@ -207,6 +211,16 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private int m3dPreload;
     /** Per page {left, right} eye images, keyed by page index. */
     private android.util.LruCache<Integer, Bitmap[]> m3dCache;
+    /** Depth maps, keyed by {@code index * 4 + mode}.
+     *
+     *  <p>A depth estimate costs a full ONNX run (1-2 s) while the warp that
+     *  turns it into eye images costs tens of milliseconds. Remembering the
+     *  depth lets a parallax change be re-warped immediately instead of
+     *  re-running the model - which is why the strength buttons used to look
+     *  like they did nothing: the new value only showed up after a re-inference
+     *  the user had already stopped waiting for. */
+    private final android.util.LruCache<Integer, Manga3DDepth.Depth> m3dDepthCache =
+            new android.util.LruCache<>(3);
     private java.util.concurrent.ExecutorService m3dExecutor;
     private final java.util.Set<Integer> m3dPending = new java.util.HashSet<>();
     /** Bumped whenever the current page changes so stale conversions are dropped. */
@@ -2305,6 +2319,13 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             // Re-selecting the current quality is a no-op, not a re-convert.
             return;
         }
+        if (was && oldMode == m3dMode && !isContinuous()
+                && mCurrent != null && !mCurrent.isRecycled() && rewarpCurrent()) {
+            // Only the parallax changed. The depth map is cached, so the new
+            // pair is tens of milliseconds away - keep the stereo layer up
+            // instead of dropping to 2D for a full re-inference.
+            return;
+        }
         // Every cached pair was built with the old mode or strength.
         dropStereoCache();
         if (isContinuous()) {
@@ -2313,6 +2334,69 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         } else if (mCurrent != null && !mCurrent.isRecycled()) {
             schedule3dForCurrent(mCurrent);
         }
+    }
+
+    /**
+     * Re-warps the page on screen with the current parallax, keeping the
+     * stereo layer (and its eye images) up until the new pair is ready.
+     *
+     * <p>Only valid when nothing but the strength changed: the depth map has to
+     * be in {@link #m3dDepthCache}, otherwise this would be as slow as a full
+     * conversion and the fallback path (drop and redo) is the better choice.
+     *
+     * @return false when the caller has to fall back to a full re-convert
+     */
+    private boolean rewarpCurrent() {
+        if (!stereoCapable() || m3dEyes == null || m3dExecutor == null) {
+            return false;
+        }
+        final int index = mIndex;
+        final int[] size = eyeSizeFor(mCurrent.getWidth(), mCurrent.getHeight(), eyeScaleFor());
+        final int mode = m3dMode;
+        final float strength = m3dStrength;
+        final float convergence = m3dConvergence;
+        final int token = m3dToken;
+        try {
+            m3dExecutor.execute(() -> {
+                Bitmap[] eyes = convert(mCurrent, size[0], size[1], mode,
+                        strength, convergence, index);
+                if (eyes == null) {
+                    return;
+                }
+                mMainHandler.post(() -> {
+                    if (mDestroyed || token != m3dToken || index != mIndex) {
+                        recycleEyes(eyes);
+                        return;
+                    }
+                    // Drop the old entry before repointing the painter:
+                    // entryRemoved() refuses to recycle what is still on
+                    // screen, and the pair is released by the collector once
+                    // nothing references it. Recycling it here would risk
+                    // pulling a bitmap out from under a recorded display list.
+                    if (m3dCache != null) {
+                        m3dCache.remove(index);
+                    }
+                    apply3dForCurrent(index, eyes);
+                    if (m3dCache != null) {
+                        m3dCache.put(index, eyes);
+                        // Pairs converted for the next pages still carry the old
+                        // parallax, and the next page turn would silently undo
+                        // the adjustment. The current pair is the one on screen,
+                        // and entryRemoved() refuses to recycle that.
+                        for (Integer stale
+                                : new java.util.ArrayList<>(m3dCache.snapshot().keySet())) {
+                            if (stale != index) {
+                                m3dCache.remove(stale);
+                            }
+                        }
+                    }
+                });
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "3D re-warp rejected", t);
+            return false;
+        }
+        return true;
     }
 
     /** Drops the converted pairs, detaching them from the painters first: the
@@ -2367,10 +2451,48 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             return;
         }
         mStereoLayerOn = enabled;
+        // The compositor crops the layer in half per eye, so each eye can only
+        // resolve half of the layer's width. With the default footprint-matched
+        // texture that is half of what 2D shows - which is exactly the soft text
+        // reported in 3D. Oversampling the layer while stereo is on gives each
+        // eye back the pixels it is missing.
+        applyStereoTextureScale(enabled);
         if (mWidgetManager != null) {
             mWidgetManager.setWidgetStereo(this, enabled);
         }
         applyStereoChrome(enabled);
+    }
+
+    /**
+     * Resizes the composition layer for the stereo split.
+     *
+     * <p>{@link MangaPanelScale} sizes the texture to the panel's on-screen
+     * footprint, which is right for 2D. In stereo the texture is cut in two,
+     * so the same budget has to be doubled. The cap keeps a fallback value
+     * ({@code displayDpi/100}) from turning into a swapchain that cannot be
+     * allocated - the failure mode there is a black panel with "Widget not
+     * found" in the log.
+     */
+    private void applyStereoTextureScale(boolean stereo) {
+        WidgetPlacement p = getPlacement();
+        if (p == null || mWidgetManager == null) {
+            return;
+        }
+        float base = MangaPanelScale.textureScale(getContext(), p);
+        float want = stereo ? base * STEREO_TEXTURE_MULT : base;
+        final float maxScale = 4096f / Math.max(1f, p.width * Math.max(0.5f, p.density));
+        want = Math.max(0.05f, Math.min(want, maxScale));
+        if (Math.abs(p.textureScale - want) < 0.005f) {
+            return;
+        }
+        p.textureScale = want;
+        mWidgetManager.updateWidget(this);
+        Log.i(TAG, "stereo textureScale " + p.textureScale + " -> tex "
+                + p.textureWidth() + "x" + p.textureHeight());
+        // The pre-scaled copy targets the screen, and the screen share of a
+        // surface texel just changed: recompute it or the page stays at the
+        // old (half-size in stereo) copy after 3D is switched off.
+        applyImageTransform();
     }
 
     /**
@@ -2470,10 +2592,20 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private Bitmap[] convert(Bitmap page, int w, int h, int mode,
                              float strength, float convergence, int index) {
         try {
-            Manga3DDepth.Depth depth = Manga3DDepth.estimate(getContext(), page, mode);
+            final int key = index * 4 + (mode == 1 ? 1 : 0);
+            Manga3DDepth.Depth depth;
+            synchronized (m3dDepthCache) {
+                depth = m3dDepthCache.get(key);
+            }
             if (depth == null) {
-                warn3dOnce();
-                return null;
+                depth = Manga3DDepth.estimate(getContext(), page, mode);
+                if (depth == null) {
+                    warn3dOnce();
+                    return null;
+                }
+                synchronized (m3dDepthCache) {
+                    m3dDepthCache.put(key, depth);
+                }
             }
             Bitmap[] eyes = Manga3DConverter.buildEyes(page, depth, w, h, strength, convergence);
             diagnostic("3d page=" + index + " " + w + "x" + h + " mode=" + mode);

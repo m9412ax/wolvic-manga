@@ -2,7 +2,11 @@
 <!-- Floating 2D->3D panel. It is a SEPARATE widget on purpose: the reader
      surface is cropped per eye while stereo is on, so anything drawn inside it
      would be split down the middle and its tap targets would move. Living on
-     its own quad keeps the buttons where they are drawn. -->
+     its own quad keeps the buttons where they are drawn.
+
+     Sizes are tuned against the panel's world size (2.15 m wide, ~2.4 m in
+     front of the viewer): 26sp here lands at roughly 6 cm of glyph height.
+     Anything smaller was reported as unreadable at that distance. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -14,80 +18,8 @@
         android:layout_height="wrap_content"
         android:layout_gravity="center"
         android:orientation="vertical"
-        android:padding="28dp"
+        android:padding="20dp"
         android:background="@drawable/manga_overlay_bg">
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="3D 立体"
-            android:textColor="#FFFFFFFF"
-            android:textSize="26sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/threeDStatus"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text=""
-            android:textColor="#FFB0B0BC"
-            android:textSize="18sp" />
-
-        <Button
-            android:id="@+id/threeDToggle"
-            android:layout_width="match_parent"
-            android:layout_height="72dp"
-            android:layout_marginTop="18dp"
-            android:text="开启 3D"
-            android:textSize="22sp" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:text="深度质量"
-            android:textColor="#FFD0D0DC"
-            android:textSize="18sp" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal">
-
-            <Button
-                android:id="@+id/threeDFast"
-                android:layout_width="0dp"
-                android:layout_height="72dp"
-                android:layout_weight="1"
-                android:layout_marginEnd="12dp"
-                android:text="流畅"
-                android:textSize="22sp" />
-
-            <Button
-                android:id="@+id/threeDFine"
-                android:layout_width="0dp"
-                android:layout_height="72dp"
-                android:layout_weight="1"
-                android:text="精细"
-                android:textSize="22sp" />
-        </LinearLayout>
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="深度估算 392 / 518 px，眼图按显示分辨率生成，与「页面解码上限」无关"
-            android:textColor="#FF8C8C98"
-            android:textSize="15sp" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:text="视差强度"
-            android:textColor="#FFD0D0DC"
-            android:textSize="18sp" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -95,37 +27,127 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <Button
-                android:id="@+id/threeDMinus"
-                android:layout_width="96dp"
-                android:layout_height="72dp"
-                android:text="－"
-                android:textSize="24sp" />
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="3D 立体"
+                android:textColor="#FFFFFFFF"
+                android:textSize="30sp"
+                android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/threeDStrength"
+                android:id="@+id/threeDStatus"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:gravity="center"
-                android:text="55%"
-                android:textColor="#FFFFFFFF"
+                android:gravity="end"
+                android:text=""
+                android:textColor="#FFB0B0BC"
+                android:textSize="21sp" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/threeDToggle"
+            android:layout_width="match_parent"
+            android:layout_height="76dp"
+            android:layout_marginTop="12dp"
+            android:text="开启 3D"
+            android:textSize="26sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="14dp"
+                android:text="深度质量"
+                android:textColor="#FFD0D0DC"
+                android:textSize="21sp" />
+
+            <Button
+                android:id="@+id/threeDFast"
+                android:layout_width="0dp"
+                android:layout_height="76dp"
+                android:layout_weight="1"
+                android:layout_marginEnd="10dp"
+                android:text="流畅"
                 android:textSize="26sp" />
 
             <Button
-                android:id="@+id/threeDPlus"
-                android:layout_width="96dp"
-                android:layout_height="72dp"
-                android:text="＋"
-                android:textSize="24sp" />
+                android:id="@+id/threeDFine"
+                android:layout_width="0dp"
+                android:layout_height="76dp"
+                android:layout_weight="1"
+                android:text="精细"
+                android:textSize="26sp" />
         </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="流畅 392 px / 精细 518 px 的深度估算，眼图按屏幕分辨率生成"
+            android:textColor="#FF8C8C98"
+            android:textSize="15sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="立体强度（视差）"
+                android:textColor="#FFD0D0DC"
+                android:textSize="21sp" />
+
+            <Button
+                android:id="@+id/threeDMinus"
+                android:layout_width="92dp"
+                android:layout_height="76dp"
+                android:text="－"
+                android:textSize="26sp" />
+
+            <TextView
+                android:id="@+id/threeDStrength"
+                android:layout_width="110dp"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:text="55%"
+                android:textColor="#FFFFFFFF"
+                android:textSize="28sp" />
+
+            <Button
+                android:id="@+id/threeDPlus"
+                android:layout_width="92dp"
+                android:layout_height="76dp"
+                android:text="＋"
+                android:textSize="26sp" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="数值越大人物越往眼前凸出；调到最高仍无变化说明该页深度差本身很小"
+            android:textColor="#FF8C8C98"
+            android:textSize="15sp" />
 
         <Button
             android:id="@+id/threeDClose"
             android:layout_width="match_parent"
-            android:layout_height="72dp"
-            android:layout_marginTop="22dp"
+            android:layout_height="76dp"
+            android:layout_marginTop="14dp"
             android:text="完成"
-            android:textSize="22sp" />
+            android:textSize="26sp" />
     </LinearLayout>
 </FrameLayout>

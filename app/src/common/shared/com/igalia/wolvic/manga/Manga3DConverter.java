@@ -368,7 +368,10 @@ public final class Manga3DConverter {
     /** Maps the 10..100 setting onto a safe parallax range. */
     public static float strengthFromPercent(int percent) {
         int p = Math.max(10, Math.min(100, percent));
-        // 10% -> 0.006 (barely there), 50% -> 0.020 (natural), 100% -> 0.036.
-        return 0.006f + (p - 10) / 90f * 0.030f;
+        // 10% -> 0.004 (barely there), 55% -> 0.024 (natural), 100% -> 0.045.
+        // The top used to be 0.036, only 1.7x the default, which on a page with
+        // a narrow depth range was hard to tell apart from the middle of the
+        // slider; the extra headroom is what makes the control readable.
+        return 0.004f + (p - 10) / 90f * 0.041f;
     }
 }
