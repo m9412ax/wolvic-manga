@@ -647,7 +647,12 @@ public final class MangaNeeViewSync {
                 Log.w(TAG, "History.json has no Items array, write skipped");
                 return;
             }
-            items.put(0, row);
+            try {
+                items.put(0, row);
+            } catch (org.json.JSONException e) {
+                Log.w(TAG, "History.json row replace failed: " + e.getMessage());
+                return;
+            }
             long[] now = null;
             try {
                 now = MangaSmb.stat(auth, path);
