@@ -77,6 +77,15 @@ public final class MangaReadingState {
         /** Page count of that chapter; 0 when not known yet. */
         public int total;
         public long ts;
+        /**
+         * Where the reader stopped last (0 based, -1 = unknown).
+         *
+         * <p>{@link #page} is the furthest image ever reached and only grows;
+         * this one is the exact position and may move BACKWARDS when an earlier
+         * page is re-read. Sync needs both: the green frames come from the max,
+         * "reopen on the same image" comes from here.
+         */
+        public int lastPage = -1;
 
         Chapter(String key) {
             this.key = key;
@@ -84,6 +93,79 @@ public final class MangaReadingState {
 
         public boolean isDone() {
             return total > 0 && page >= total - 1;
+        }
+
+        /** Page the reader should open at (clamped to the known page count). */
+        public int resumePage() {
+            int p = lastPage >= 0 ? lastPage : page;
+            if (total > 0) {
+                p = Math.min(p, total - 1);
+            }
+            return Math.max(0, p);
+        }
+
+        /**
+         * Merges another copy of this mark.
+         *
+         * <p>Each field converges on its own, which is what makes a three-way
+         * (VR / SMB / 115) sync independent of arrival order:
+         * <ul>
+         *   <li>{@code page}: join with max(), so it is idempotent, commutative
+         *       and associative - re-syncing never changes the result.
+         *   <li>{@code lastPage} / {@code total}: last writer wins by
+         *       timestamp; equal stamps are broken by the larger value so two
+         *       devices carrying the same clock can never ping-pong.
+         * </ul>
+         * The old code did "newest ts wins, then max(page)", which gave a
+         * DIFFERENT result depending on which remote was merged first.
+         *
+         * @return true when this mark changed (including ts only).
+         */
+        boolean merge(Chapter in) {
+            if (in == null) {
+                return false;
+            }
+            boolean changed = false;
+            int inTotal = Math.max(0, in.total);
+            int inLast = in.lastPage >= 0 ? in.lastPage : Math.max(0, in.page);
+            if (in.ts > ts) {
+                if (inLast != lastPage) {
+                    lastPage = inLast;
+                    changed = true;
+                }
+                if (inTotal > 0 && inTotal != total) {
+                    total = inTotal;
+                    changed = true;
+                }
+                ts = in.ts;
+                changed = true;
+            } else if (in.ts == ts) {
+                if (inLast > lastPage) {
+                    lastPage = inLast;
+                    changed = true;
+                }
+                if (inTotal > total) {
+                    total = inTotal;
+                    changed = true;
+                }
+            }
+            int inMax = Math.max(in.page, inLast);
+            if (inMax > page) {
+                page = inMax;
+                changed = true;
+            }
+            // A chapter whose images were removed must not stay "fully read".
+            if (total > 0) {
+                if (page > total - 1) {
+                    page = total - 1;
+                    changed = true;
+                }
+                if (lastPage > total - 1) {
+                    lastPage = total - 1;
+                    changed = true;
+                }
+            }
+            return changed;
         }
     }
 
@@ -183,6 +265,7 @@ public final class MangaReadingState {
                 Log.i(TAG, "healing corrupt mark " + key + " " + chapter.page + " -> " + page
                         + " (" + total + " pages)");
                 chapter.page = page;
+                chapter.lastPage = page;
                 changed = true;
             }
             if (chapter.total > total && chapter.page >= chapter.total) {
@@ -196,6 +279,13 @@ public final class MangaReadingState {
         }
         if (total > chapter.total) {
             chapter.total = total;
+            changed = true;
+        }
+        // The exact position always follows this device, even when it moves
+        // backwards: re-reading page 3 after page 50 is a real position.
+        int last = total > 0 ? Math.max(0, Math.min(page, total - 1)) : Math.max(0, page);
+        if (chapter.lastPage != last) {
+            chapter.lastPage = last;
             changed = true;
         }
         chapter.ts = System.currentTimeMillis();
@@ -324,19 +414,19 @@ public final class MangaReadingState {
             copy.page = c.page;
             copy.total = c.total;
             copy.ts = c.ts;
+            copy.lastPage = c.lastPage;
             out.add(copy);
         }
         return out;
     }
 
     /**
-     * Merges a remote chapter mark. The newer timestamp wins; the page index
-     * never moves backwards when both sides agree on the page count.
-     * @return true when local state actually changed.
+     * Bulk merge of many marks, persisting only once so importing a 12k-row
+     * history does not write the whole TSV blob 12k times.
+     *
+     * <p>Each mark goes through {@link Chapter#merge}, so the result is the
+     * same no matter which remote (VR / SMB / 115) answered first.
      */
-    /** Bulk variant of {@link #importChapter}: merges many marks but persists
-     *  only once, so importing a 12k-row history does not write the whole TSV
-     *  blob 12k times. */
     public int importChapters(List<Chapter> incoming) {
         if (incoming == null || incoming.isEmpty()) {
             return 0;
@@ -354,15 +444,8 @@ public final class MangaReadingState {
             if (local == null) {
                 mChapters.put(in.key, in);
                 changed++;
-            } else if (in.ts > local.ts) {
-                int newPage = local.total == in.total
-                        ? Math.max(local.page, in.page) : Math.max(0, in.page);
-                if (newPage != local.page || in.total != local.total) {
-                    changed++;
-                }
-                local.page = newPage;
-                local.total = Math.max(0, in.total);
-                local.ts = in.ts;
+            } else if (local.merge(in)) {
+                changed++;
             }
         }
         if (changed > 0) {
@@ -371,34 +454,25 @@ public final class MangaReadingState {
         return changed;
     }
 
+    /** Merges one remote mark. */
+    public boolean importChapter(Chapter in) {
+        if (in == null || TextUtils.isEmpty(in.key)) {
+            return false;
+        }
+        return importChapters(java.util.Collections.singletonList(in)) > 0;
+    }
+
+    /** Legacy entry point: the remote page is both its max and its position. */
     public boolean importChapter(String key, int page, int total, long ts) {
         if (TextUtils.isEmpty(key)) {
             return false;
         }
-        load();
-        Chapter local = mChapters.get(key);
-        if (local == null) {
-            local = new Chapter(key);
-            mChapters.put(key, local);
-            local.page = Math.max(0, page);
-            local.total = Math.max(0, total);
-            local.ts = ts > 0 ? ts : System.currentTimeMillis();
-            saveChapters();
-            return true;
-        }
-        if (ts <= local.ts) {
-            return false;
-        }
-        int newPage = local.total == total
-                ? Math.max(local.page, page) : Math.max(0, page);
-        boolean changed = newPage != local.page || Math.max(0, total) != local.total;
-        local.page = newPage;
-        local.total = Math.max(0, total);
-        local.ts = ts;
-        if (changed) {
-            saveChapters();
-        }
-        return changed;
+        Chapter in = new Chapter(key);
+        in.page = Math.max(0, page);
+        in.total = Math.max(0, total);
+        in.ts = ts > 0 ? ts : System.currentTimeMillis();
+        in.lastPage = in.page;
+        return importChapter(in);
     }
 
     /** Merges one remote 历史 row; newer timestamp wins. @return true if changed */
@@ -623,6 +697,14 @@ public final class MangaReadingState {
                     chapter.page = Integer.parseInt(parts[1]);
                     chapter.total = Integer.parseInt(parts[2]);
                     chapter.ts = Long.parseLong(parts[3]);
+                    // 5th column (lastPage) appeared with 3-way sync. A mark
+                    // written by an older build simply has no exact position.
+                    if (parts.length > 4) {
+                        try {
+                            chapter.lastPage = Integer.parseInt(parts[4]);
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
                     Chapter old = mChapters.get(chapter.key);
                     // Keep the newer mark when two legacy keys collapse into one.
                     if (old == null || chapter.ts > old.ts) {
@@ -691,7 +773,8 @@ public final class MangaReadingState {
             sb.append(c.key.replace('\t', ' ').replace('\n', ' ')).append('\t')
                     .append(c.page).append('\t')
                     .append(c.total).append('\t')
-                    .append(c.ts);
+                    .append(c.ts).append('\t')
+                    .append(c.lastPage);
         }
         mPrefs.edit().putString(KEY_CHAPTERS, sb.toString()).apply();
     }

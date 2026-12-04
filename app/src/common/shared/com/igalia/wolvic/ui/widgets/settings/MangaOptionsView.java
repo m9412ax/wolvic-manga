@@ -230,8 +230,10 @@ public class MangaOptionsView extends SettingsView
                 MangaSettings.SYNC_SMB_SHARE);
         edit("SMB 同步文件夹（相对共享根，默认 APP/NeeView/Profile）",
                 MangaSettings.SYNC_NEEV_FOLDER);
-        radio("同步后端", MangaSettings.SYNC_BACKEND,
-                new String[]{"SMB 共享目录", "115 网盘目录"}, new int[]{0, 1});
+        // Two independent destinations: both can be on, which is what makes
+        // VR / SMB / 115 a three-way merge instead of an either/or copy.
+        switchRow("同步到 SMB 共享目录", MangaSettings.SYNC_SMB_ENABLED);
+        switchRow("同步到 115 网盘目录", MangaSettings.SYNC_115_ENABLED);
         edit("同步文件夹名（建在共享/网盘根目录）", MangaSettings.SYNC_FOLDER);
         edit("115 同步所在目录 cid（0 = 网盘根目录）", MangaSettings.SYNC_115_CID);
         edit("本机名称（写入同步文件）", MangaSettings.SYNC_DEVICE);

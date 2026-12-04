@@ -2327,7 +2327,7 @@ public class MangaLibraryWidget extends UIWidget {
                         index = hinted;
                         MangaReadingState.Chapter mark = MangaReadingState.get(getContext())
                                 .chapter(manga.chapterKey(chapters.get(hinted)));
-                        page = mark == null ? 0 : mark.page;
+                        page = mark == null ? 0 : mark.resumePage();
                         frac = 0f;
                     }
                 }
@@ -2387,7 +2387,7 @@ public class MangaLibraryWidget extends UIWidget {
             MangaReadingState.Chapter mark = state.chapter(manga.chapterKey(chapters.get(i)));
             if (mark != null) {
                 best = i;
-                page = Math.max(0, mark.page);
+                page = mark.resumePage();
             }
         }
         return best < 0 ? null : new int[]{best, page};
@@ -4183,7 +4183,7 @@ public class MangaLibraryWidget extends UIWidget {
         record.chapterKey = chapterKey;
         MangaReadingState.Chapter chapter = state.chapter(chapterKey);
         if (chapter != null) {
-            record.page = chapter.page;
+            record.page = chapter.resumePage();
             record.total = chapter.total;
         }
         state.noteRecord(record);

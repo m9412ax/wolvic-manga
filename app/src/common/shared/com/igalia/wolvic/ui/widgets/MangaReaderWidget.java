@@ -1461,10 +1461,13 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             return -1;
         }
         MangaReadingState.Chapter mark = MangaReadingState.get(getContext()).chapter(key);
-        if (mark == null || mark.page <= 0) {
+        if (mark == null) {
             return -1;
         }
-        return mark.page;
+        // resumePage(): the exact image, not the furthest one. A PC that
+        // re-read an earlier page must be followed here.
+        int page = mark.resumePage();
+        return page > 0 ? page : -1;
     }
 
     /** Authoritative page count: the downloader's real total when known,

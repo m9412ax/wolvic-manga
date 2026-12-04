@@ -283,6 +283,9 @@ public final class MangaSync {
                 item.put("page", c.page);
                 item.put("total", c.total);
                 item.put("ts", c.ts);
+                // Exact resume position (may be behind "page" when the user
+                // re-read an earlier image). Older peers ignore this key.
+                item.put("last", c.lastPage);
                 chapters.put(item);
             }
             root.put("chapters", chapters);
@@ -359,9 +362,9 @@ public final class MangaSync {
                 // folder with the same mapped path can pick the mark up.
                 key = id;
             }
-            boolean changed = state.importChapter(key,
-                    item.optInt("page", 0), item.optInt("total", 0),
-                    item.optLong("ts", 0));
+            boolean changed = state.importChapter(mark(
+                    key, item.optInt("page", 0), item.optInt("total", 0),
+                    item.optLong("ts", 0), item.has("last") ? item.optInt("last", 0) : -1));
             if (changed) {
                 result.chapters++;
                 changedKeys.add(key);
@@ -425,6 +428,17 @@ public final class MangaSync {
         return result;
     }
 
+    /** Builds one chapter mark from a sync-file row. */
+    private static MangaReadingState.Chapter mark(String key, int page, int total,
+                                                  long ts, int last) {
+        MangaReadingState.Chapter c = new MangaReadingState.Chapter(key);
+        c.page = Math.max(0, page);
+        c.total = Math.max(0, total);
+        c.ts = ts > 0 ? ts : System.currentTimeMillis();
+        c.lastPage = last >= 0 ? last : c.page;
+        return c;
+    }
+
     /** Writes the imported chapter/page into the key the reader actually
      *  resumes from. Without this, remote progress only colours the cards. */
     public static void updateLegacyResume(Context context, MangaSettings settings,
@@ -454,7 +468,7 @@ public final class MangaSync {
             } else {
                 legacyKey = "local:" + book;
                 // A chapter folder opened directly reads this per-page pref.
-                editor.putInt("page:" + key, mark.page);
+                editor.putInt("page:" + key, mark.resumePage());
             }
             List<String> siblings = new ArrayList<>();
             for (MangaReadingState.Chapter c : all) {
@@ -468,7 +482,7 @@ public final class MangaSync {
             // holds MARKED chapters, so [index] is not the real playlist index
             // and the bookshelf must be able to resolve the chapter directly.
             editor.putString("chap:" + legacyKey,
-                    index + "|" + Math.max(0, mark.page) + "|0\t" + key);
+                    index + "|" + mark.resumePage() + "|0\t" + key);
         }
         editor.apply();
         Log.i(TAG, "updated legacy resume for " + changedKeys.size() + " chapters");
@@ -493,11 +507,27 @@ public final class MangaSync {
         return folder + "/" + FILE_NAME;
     }
 
-    /** Reads the remote manifest. Returns null when there is none yet. */
-    public static JSONObject pull(Context context, MangaSettings settings) throws Exception {
-        int backend = settings.integer(MangaSettings.SYNC_BACKEND);
+    /** SMB share and the 115 drive can BOTH be enabled: three-way sync
+     *  (VR + SMB + 115) instead of the old either/or choice. */
+    public static final int BIT_SMB = 1;
+    public static final int BIT_115 = 2;
+
+    /** Enabled sync destinations as a bit mask (0 = none selected). */
+    public static int targets(MangaSettings settings) {
+        int mask = 0;
+        if (settings.bool(MangaSettings.SYNC_SMB_ENABLED)) {
+            mask |= BIT_SMB;
+        }
+        if (settings.bool(MangaSettings.SYNC_115_ENABLED)) {
+            mask |= BIT_115;
+        }
+        return mask;
+    }
+
+    /** Reads ONE remote manifest. Returns null when it does not exist yet. */
+    public static JSONObject pullOne(MangaSettings settings, int target) throws Exception {
         String raw;
-        if (backend == BACKEND_115) {
+        if ((target & BIT_115) != 0) {
             String cookie = settings.text(MangaSettings.P115_COOKIE);
             if (cookie.isEmpty()) {
                 throw new IllegalStateException("请先登录 115");
@@ -519,11 +549,11 @@ public final class MangaSync {
         return new JSONObject(raw);
     }
 
-    /** Writes the merged local state back to the sync folder. */
-    public static void push(Context context, MangaSettings settings) throws Exception {
-        String body = exportState(context, settings).toString(2);
-        int backend = settings.integer(MangaSettings.SYNC_BACKEND);
-        if (backend == BACKEND_115) {
+    /** Writes ONE already-merged document to one destination. */
+    public static void pushOne(MangaSettings settings, int target, JSONObject doc)
+            throws Exception {
+        String body = doc.toString(2);
+        if ((target & BIT_115) != 0) {
             String cookie = settings.text(MangaSettings.P115_COOKIE);
             if (cookie.isEmpty()) {
                 throw new IllegalStateException("请先登录 115");
@@ -537,21 +567,71 @@ public final class MangaSync {
         }
     }
 
-    /** Pull → merge → push. Safe to call from a background thread only. */
+    /**
+     * Pull every enabled remote → merge → push the SAME merged document to all
+     * of them. Safe to call from a background thread only.
+     *
+     * <p>Nothing is ever overwritten with one side's snapshot: each chapter is
+     * merged field by field (see {@link MangaReadingState.Chapter#merge}), so
+     * a backend that is momentarily unreachable cannot erase the others, and
+     * the second run always converges on the same document.
+     */
     public static Result sync(Context context, MangaSettings settings) {
-        try {
-            JSONObject remote = pull(context, settings);
-            Result merged = remote == null
-                    ? Result.ok("远端还没有同步文件，已创建") : importState(context, settings, remote);
-            push(context, settings);
-            settings.put(MangaSettings.SYNC_LAST_TS, System.currentTimeMillis());
-            merged.ok = true;
-            merged.message = "同步完成 · " + merged.message;
-            Log.i(TAG, merged.message);
-            return merged;
-        } catch (Exception e) {
-            Log.w(TAG, "sync failed: " + e);
-            return Result.fail("同步失败：" + e.getMessage());
+        int mask = targets(settings);
+        if (mask == 0) {
+            return Result.fail("未选择同步位置：SMB 共享 / 115 网盘 至少启用一个");
         }
+        List<String> errors = new ArrayList<>();
+        Result merged = Result.ok("已同步");
+        boolean pulledAny = false;
+        // Fixed order (SMB, then 115) keeps counters and logs reproducible;
+        // the merge itself does not depend on the order.
+        for (int target : new int[]{BIT_SMB, BIT_115}) {
+            if ((mask & target) == 0) {
+                continue;
+            }
+            String name = target == BIT_115 ? "115" : "SMB";
+            try {
+                JSONObject remote = pullOne(settings, target);
+                if (remote == null) {
+                    continue;
+                }
+                Result part = importState(context, settings, remote);
+                merged.chapters += part.chapters;
+                merged.history += part.history;
+                merged.books += part.books;
+                pulledAny = true;
+            } catch (Exception e) {
+                errors.add(name + " 读取：" + e.getMessage());
+                Log.w(TAG, name + " pull failed: " + e);
+            }
+        }
+
+        JSONObject doc = exportState(context, settings);
+        int pushed = 0;
+        for (int target : new int[]{BIT_SMB, BIT_115}) {
+            if ((mask & target) == 0) {
+                continue;
+            }
+            String name = target == BIT_115 ? "115" : "SMB";
+            try {
+                pushOne(settings, target, doc);
+                pushed++;
+            } catch (Exception e) {
+                errors.add(name + " 写入：" + e.getMessage());
+                Log.w(TAG, name + " push failed: " + e);
+            }
+        }
+        if (pushed == 0) {
+            return Result.fail("同步失败：" + android.text.TextUtils.join("；", errors));
+        }
+        settings.put(MangaSettings.SYNC_LAST_TS, System.currentTimeMillis());
+        merged.ok = true;
+        merged.message = (pushed > 1 ? "双端同步完成" : "同步完成")
+                + " · " + (pulledAny ? "章节 +" + merged.chapters + " · 历史 +"
+                + merged.history + " · 书架 +" + merged.books : "远端还没有同步文件，已创建")
+                + (errors.isEmpty() ? "" : " · 部分失败：" + android.text.TextUtils.join("；", errors));
+        Log.i(TAG, merged.message);
+        return merged;
     }
 }

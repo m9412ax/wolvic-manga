@@ -160,8 +160,14 @@ public final class MangaSettings {
     // ------------------------------------------------------------- sync
     /** Master switch for the cross-device progress sync folder. Default off. */
     public static final String SYNC_ENABLED = "sync_enabled";
-    /** Storage backend: 0 = SMB share, 1 = 115 netdisk. */
+    /** Storage backend: 0 = SMB share, 1 = 115 netdisk. Kept only so an
+     *  existing setup migrates; the two switches below are what matters now. */
     public static final String SYNC_BACKEND = "sync_backend";
+    /** Push/pull to the SMB share. Independent of the 115 switch, so the same
+     *  merged document can live in both places at once. */
+    public static final String SYNC_SMB_ENABLED = "sync_smb_enabled";
+    /** Push/pull to the 115 netdisk. */
+    public static final String SYNC_115_ENABLED = "sync_115_enabled";
     /** Folder name created at the root of the chosen backend. */
     public static final String SYNC_FOLDER = "sync_folder";
     /** 115 cid of the folder that holds the sync directory ("" = drive root). */
@@ -247,6 +253,29 @@ public final class MangaSettings {
 
     private MangaSettings(Context context) {
         mContext = context.getApplicationContext();
+        migrateSyncTargets();
+    }
+
+    /** True once the legacy single-backend choice has been expanded. */
+    private static boolean sSyncTargetsMigrated;
+
+    /**
+     * One-time migration from the old 同步后端 radio (single choice) to the two
+     * independent switches, so an existing SMB (or 115) setup keeps syncing
+     * after the upgrade instead of silently losing its destination.
+     */
+    private void migrateSyncTargets() {
+        if (sSyncTargetsMigrated) {
+            return;
+        }
+        sSyncTargetsMigrated = true;
+        SharedPreferences p = prefs();
+        if (p.contains(SYNC_SMB_ENABLED) || p.contains(SYNC_115_ENABLED)) {
+            return;
+        }
+        boolean to115 = p.getInt(SYNC_BACKEND, 0) == 1;
+        p.edit().putBoolean(SYNC_SMB_ENABLED, !to115)
+                .putBoolean(SYNC_115_ENABLED, to115).apply();
     }
 
     public static MangaSettings get(@NonNull Context context) {
@@ -446,6 +475,8 @@ public final class MangaSettings {
 
     public void resetAll() {
         prefs().edit().clear().apply();
+        // Let the next instance re-seed the per-destination switches.
+        sSyncTargetsMigrated = false;
     }
 
     // ----------------------------------------------------------- accessors

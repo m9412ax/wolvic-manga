@@ -317,6 +317,7 @@ public final class MangaNeeViewSync {
             // can never be mistaken for "finished".
             MangaReadingState.Chapter c = new MangaReadingState.Chapter(folder);
             c.page = page - 1;
+            c.lastPage = page - 1;   // a history row is an exact position
             c.total = Math.max(0, total);
             c.ts = parseStamp(row.optString("LastAccessTime", ""));
             batch.add(c);
@@ -470,6 +471,23 @@ public final class MangaNeeViewSync {
 
             MangaReadingState state = MangaReadingState.get(context);
 
+            // --- 115 -> VR -------------------------------------------------
+            // NeeView direct mode owns the SMB side (History.json itself), so
+            // only the 115 destination is read/written here. Pulling first
+            // lets a newer 115 mark win the merge below instead of being
+            // stamped over by an older PC row.
+            final boolean sync115 = settings.bool(MangaSettings.SYNC_115_ENABLED);
+            if (sync115) {
+                try {
+                    JSONObject remote = MangaSync.pullOne(settings, MangaSync.BIT_115);
+                    if (remote != null) {
+                        MangaSync.importState(context, settings, remote);
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "115 pull failed: " + e.getMessage());
+                }
+            }
+
             // --- PC -> VR: whole history paints the blue/green frames ------
             // The 历史 page only shows one row, but NeeView's other thousands
             // of rows are real reading marks: import them so folders and files
@@ -544,7 +562,7 @@ public final class MangaNeeViewSync {
             if (isDrivePath(outId) && mark != null) {
                 List<String> names = pageNames(settings, chapterPath(key));
                 if (!names.isEmpty()) {
-                    int idx = Math.max(0, Math.min(mark.page, names.size() - 1));
+                    int idx = Math.max(0, Math.min(mark.resumePage(), names.size() - 1));
                     outPage = names.get(idx);
                 }
             }
@@ -563,6 +581,14 @@ public final class MangaNeeViewSync {
             writeStartupPosition(settings, outId, outPage);
 
             int books = syncBookmarks(context, settings);
+            if (sync115) {
+                try {
+                    MangaSync.pushOne(settings, MangaSync.BIT_115,
+                            MangaSync.exportState(context, settings));
+                } catch (Exception e) {
+                    Log.w(TAG, "115 push failed: " + e.getMessage());
+                }
+            }
             settings.put(MangaSettings.SYNC_LAST_TS, System.currentTimeMillis());
             Log.i(TAG, "synced row: " + outId + " page=" + outPage + " bookmarks=" + books);
             return MangaSync.Result.ok("已同步 NeeView：最近阅读 + " + books + " 个书签");
