@@ -478,7 +478,9 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             mStereoView = new StereoLayerView(getContext());
             mStereoView.setVisibility(View.GONE);
             ((ViewGroup) mPageStage).addView(mStereoView, 1,
-                    new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
+                    new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT));
         }
         mVideoTexture = findViewById(R.id.videoTexture);
         mPageCounter = findViewById(R.id.pageCounter);
