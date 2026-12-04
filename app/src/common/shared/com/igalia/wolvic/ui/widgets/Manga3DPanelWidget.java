@@ -40,6 +40,13 @@ public class Manga3DPanelWidget extends UIWidget {
     /** Distance in front of the reader's plane, in placement units (1/360 m). */
     private static final float PANEL_Z = -35f;
 
+    /** Panel width as a fraction of the reader's width: the page is a couple of
+     *  metres across, so a fixed 0.78 m panel looked like a postage stamp and
+     *  its buttons were impossible to aim at. */
+    private static final float WIDTH_RATIO = 0.55f;
+    private static final float MIN_WIDTH = 1.15f;
+    private static final float MAX_WIDTH = 1.45f;
+
     private MangaSettings mSettings;
     private MangaReaderWidget mReader;
     private boolean mAdded;
@@ -178,16 +185,29 @@ public class Manga3DPanelWidget extends UIWidget {
     private void attachTo(MangaReaderWidget aReader) {
         WidgetPlacement t = aReader.getPlacement();
         WidgetPlacement p = getPlacement();
-        float readerWorldHeight = t.worldWidth
-                * ((float) t.height / (float) Math.max(1, t.width)) * 360.0f;
+        final float readerWorldWidth = t.worldWidth;
+        final float readerAspect = (float) t.height / (float) Math.max(1, t.width);
+        final float readerWorldHeight = readerWorldWidth * readerAspect;
+
+        // Big enough to hit with a controller ray from a normal viewing
+        // distance, but never wider than the page it floats in front of.
+        float panelWorldWidth = Math.max(MIN_WIDTH,
+                Math.min(MAX_WIDTH, readerWorldWidth * WIDTH_RATIO));
+        float panelAspect = (float) p.height / (float) Math.max(1, p.width);
+        float panelWorldHeight = panelWorldWidth * panelAspect;
+        p.worldWidth = panelWorldWidth;
+        // The texture has to follow the physical size, otherwise a bigger panel
+        // is just the same pixels stretched over more degrees of view.
+        p.textureScale = MangaPanelScale.textureScale(getContext(), p);
 
         p.parentHandle = aReader.getHandle();
         p.parentAnchorX = 0.5f;
         p.parentAnchorY = 0.5f;
         p.translationX = 0f;
-        // Centre of the panel a quarter of the reader's height below its own
-        // centre: the upper part of the picture stays visible while adjusting.
-        p.translationY = -readerWorldHeight * 0.22f;
+        // Bottom-aligned inside the page with a small margin, so the top of the
+        // artwork stays visible while the controls are being used.
+        float overhang = (readerWorldHeight - panelWorldHeight) * 0.5f - 0.12f;
+        p.translationY = -(Math.max(0f, overhang)) * 360f;
         p.translationZ = PANEL_Z;
         p.visible = true;
 
@@ -201,9 +221,9 @@ public class Manga3DPanelWidget extends UIWidget {
 
     @Override
     protected void initializeWidgetPlacement(WidgetPlacement aPlacement) {
-        aPlacement.width = dp(560);
-        aPlacement.height = dp(700);
-        aPlacement.worldWidth = 0.78f;
+        aPlacement.width = dp(700);
+        aPlacement.height = dp(900);
+        aPlacement.worldWidth = 1.30f;
         aPlacement.anchorX = 0.5f;
         aPlacement.anchorY = 0.5f;
         aPlacement.parentAnchorX = 0.5f;

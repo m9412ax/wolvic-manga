@@ -387,7 +387,7 @@ public class MangaOptionsView extends SettingsView
     private void buildAdvanced() {
         section("性能");
         switchRow("阅读器硬件加速", MangaSettings.ADV_HW_ACCEL);
-        radio("页面最大解码边长", MangaSettings.ADV_MAX_DECODE_PX,
+        radio("页面解码上限（长边 · 仅 2D）", MangaSettings.ADV_MAX_DECODE_PX,
                 new String[]{"800 px", "1200 px", "1600 px", "2400 px", "3200 px"},
                 new int[]{800, 1200, 1600, 2400, 3200});
         switchRow("输出诊断日志", MangaSettings.ADV_LOGGING);

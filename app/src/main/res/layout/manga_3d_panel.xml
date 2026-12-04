@@ -74,6 +74,14 @@
         </LinearLayout>
 
         <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="深度估算 392 / 518 px，眼图按显示分辨率生成，与「页面解码上限」无关"
+            android:textColor="#FF8C8C98"
+            android:textSize="15sp" />
+
+        <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"

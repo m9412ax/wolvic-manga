@@ -2525,6 +2525,13 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         }
         setStereoLayer(true);
         invalidate();
+        // A page converted right after being opened can land before the image
+        // view has been measured, in which case the record below bakes in an
+        // identity matrix and the frame looks zoomed into the top-left corner.
+        // Re-record once layout has produced the real transform.
+        if (mPageImage != null) {
+            mPageImage.post(this::invalidateStereo);
+        }
         if (!mWidgetDumped) {
             postDelayed(this::dumpCompositeOnce, 700);
         }
@@ -2783,7 +2790,26 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             return;
         }
         pageImageOffset(m3dOffset);
-        m3dDst.set(0f, 0f, mDisplayWidth, mDisplayHeight);
+        // The ImageView may be showing a *prefiltered* copy smaller than the
+        // decoded page (mShownK < 1), and mMatrix is compensated for that. So
+        // the eye has to be drawn into the size of the bitmap that is actually
+        // installed, not into the decode size: using mDisplayWidth here scaled
+        // the picture by 1/mShownK - a freshly opened page showed only its
+        // top-left corner until the next page turn reset the copy.
+        float drawW = mDisplayWidth;
+        float drawH = mDisplayHeight;
+        if (mPageImage != null) {
+            android.graphics.drawable.Drawable shown = mPageImage.getDrawable();
+            if (shown != null) {
+                final int iw = shown.getIntrinsicWidth();
+                final int ih = shown.getIntrinsicHeight();
+                if (iw > 0 && ih > 0) {
+                    drawW = iw;
+                    drawH = ih;
+                }
+            }
+        }
+        m3dDst.set(0f, 0f, drawW, drawH);
         canvas.save();
         canvas.translate(m3dOffset[0], m3dOffset[1]);
         canvas.concat(mMatrix);
@@ -3921,6 +3947,20 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         }
         if (!mTiledPage) {
             schedulePrescale(sx);
+        }
+        // While stereo is on the page is painted by StereoLayerView, which
+        // records mMatrix into a hardware display list when it is invalidated.
+        // Updating the matrix alone leaves that display list untouched, so the
+        // new geometry only showed up after the next page turn re-recorded it.
+        invalidateStereo();
+    }
+
+    /** Forces the stereo painter to re-record its display list (it reads
+     *  mMatrix and the page offset at record time, not at replay time). */
+    private void invalidateStereo() {
+        if (mStereoDraw && mStereoView != null
+                && mStereoView.getVisibility() == View.VISIBLE) {
+            mStereoView.invalidate();
         }
     }
 
@@ -6893,6 +6933,11 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         @Override
         protected void onDraw(Canvas canvas) {
             if (!mStereoDraw || mDestroyed || m3dEyes == null) {
+                return;
+            }
+            // Without a measured page there is no transform to paint with;
+            // drawing anyway would show an unscaled page in a corner.
+            if (mPageImage == null || mPageImage.getWidth() <= 0) {
                 return;
             }
             final int w = getWidth();
