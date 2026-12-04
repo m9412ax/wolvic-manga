@@ -12,62 +12,61 @@ import android.util.Log;
  * Turns one flat page plus its depth map into the two eye images the reader
  * paints side by side.
  *
- * <p>Plain depth-image-based rendering: every output pixel is pulled from the
- * source with a horizontal offset proportional to {@code (depth - convergence)},
- * negative in the left eye and positive in the right one, so near content ends
- * up in front of the page (crossed disparity, pop-out).
+ * <p>The geometry follows the reference player's two shaders
+ * ({@code photo.gdshader} for photographs, {@code video_rvm_pair.gdshader} for
+ * the matted path). Both do the same thing, and it is the opposite of the
+ * naive depth warp:
  *
- * <p>The naive version of that warp smears foreground edges: sampling "through"
- * a near object drags the object's pixels into the background beside it, and
- * because the offset is proportional to depth the smear is as wide as the
- * parallax. On a face that reads as a duplicated half of a body next to the
- * real one. So every sample is depth-checked: when the pixel about to be pulled
- * in belongs to a much nearer object than the pixel being filled, the offset is
- * shortened until it lands on content of the same depth. The background then
- * stays put instead of being invaded.
+ * <p>A forward warp moves every source pixel to where its own parallax puts it.
+ * Near content then slides over far content, and the pixels it uncovers have to
+ * be invented - that invention is the smear beside a silhouette, and on a face
+ * it reads as a duplicated half of a body. The reference does the inverse: for
+ * every <em>output</em> pixel it solves which source point would have landed
+ * there, and samples that one. The mapping
  *
- * <p>Two details decide whether that check is invisible or shows up as a dashed
- * outline along every contour:
+ * <pre>  f(s) = s + side * (near(s) - convergence) * k</pre>
  *
- * <ul>
- *   <li>the shortened offset has to vary continuously. Rounding it to a handful
- *       of fixed steps leaves a ladder of offset values that the eye reads as
- *       dashes, so the longest safe offset is found by bisection instead;</li>
- *   <li>the offset field is smoothed along the scanline (never across a depth
- *       silhouette), which removes the single-pixel accept/reject decisions the
- *       depth estimate's noise produces.</li>
- * </ul>
+ * <p>is monotone in {@code s} (the slope is {@code 1 + dn/ds * k}, and
+ * {@code k} is a couple of percent of the width), so the solve is a bracketed
+ * search: the source of a near sample can only be within
+ * {@code [shown - (1-conv)k, shown + conv*k]} of the output column. The
+ * reference bisects that bracket six times and then takes one fixed-point step,
+ * which is exact wherever the depth is locally constant. Nothing is invented,
+ * near content compresses its neighbour instead of covering it, and no edge is
+ * ever sampled from two objects.
  *
- * <p>Colour is sampled with a plain bilinear tap, except across a depth step:
- * averaging a foreground pixel with a background pixel produces a bright seam
- * exactly on the contour, which is the other half of the "dotted line" look. In
- * that case the nearer of the two texels is used unchanged.
+ * <p>Everything is per eye and per pixel: each eye gets a complete, physically
+ * consistent picture, so the two images the compositor hands out cannot beat
+ * against each other. That is why this path shows no ghosting at strengths that
+ * would tear a forward warp apart.
  *
- * <p>Sampling is bilinear horizontally and nearest vertically: a depth map is
- * smooth along a scanline but noisy between them, and vertical interpolation
- * costs a third of the frame time for no visible gain.
+ * <p>Calibration is the reference's own: a full near-to-far sweep spans
+ * {@link #BASE_PARALLAX} of the image width, and the depth that stays on the
+ * screen plane is {@link #CONVERGENCE}. Both are taken from the shaders, so the
+ * "50 %" position of the slider means what it means in the reference player.
  */
 public final class Manga3DConverter {
 
     private static final String TAG = "Manga3D";
 
-    /** Fraction of the width over which the parallax is eased back to zero. */
-    private static final float EDGE_EASE = 0.08f;
+    /**
+     * Full-scale parallax as a fraction of the eye width (near 0 -> 1).
+     * Straight from {@code photo.gdshader}, where the per-pixel shift is
+     * {@code (near - 0.35) * 0.0175 * depth_strength}, and from
+     * {@code video_rvm_pair.gdshader}, where the same number is
+     * {@code depth_shift * 0.5} with {@code depth_shift = 0.035}.
+     */
+    public static final float BASE_PARALLAX = 0.0175f;
+
+    /** Depth that sits exactly on the screen plane (both reference shaders). */
+    public static final float CONVERGENCE = 0.35f;
 
     /**
-     * Depth difference over which a sample counts as "a different object".
-     * Depth is normalised to 0..1, so this is 4.5 % of the whole range: large
-     * enough to ride over the ramp inside one object, small enough to catch a
-     * silhouette.
+     * The parallax is eased to zero over this fraction of the width. The
+     * reference simply discards outside the picture; the reader draws a page
+     * that ends, and a hard jump there slices whatever touches the border.
      */
-    private static final float DEPTH_EDGE = 0.045f;
-
-    /** Bisection steps used to find the longest safe offset. Five steps leave
-     *  the offset accurate to 1/32 of the parallax, far below one pixel. */
-    private static final int BISECT_STEPS = 5;
-
-    /** Edge-preserving smoothing passes over the offset field. */
-    private static final int SMOOTH_PASSES = 2;
+    private static final float EDGE_EASE = 0.03f;
 
     private Manga3DConverter() {
     }
@@ -77,8 +76,9 @@ public final class Manga3DConverter {
      * @param depth       inverse depth 0..1 from {@link Manga3DDepth}
      * @param outW        width of each eye image
      * @param outH        height of each eye image
-     * @param strength    peak parallax as a fraction of outW (0.006 .. 0.036)
-     * @param convergence depth that sits exactly on the screen plane (0..1)
+     * @param strength    full-scale parallax as a fraction of outW
+     *                    ({@link #BASE_PARALLAX} at 50 %)
+     * @param convergence depth that sits exactly on the screen plane
      * @return {left, right}, or {@code null} when the input is unusable
      */
     public static Bitmap[] buildEyes(Bitmap source, Manga3DDepth.Depth depth,
@@ -88,13 +88,13 @@ public final class Manga3DConverter {
                 || depth.data == null || outW < 16 || outH < 16) {
             return null;
         }
-        long start = System.currentTimeMillis();
+        final long start = System.currentTimeMillis();
         Bitmap scaled = source;
         if (source.getWidth() != outW || source.getHeight() != outH) {
             // Step-halving + unsharp instead of a single bilinear tap: the eye
             // is usually a downscale of the page, and plain bilinear drops
-            // every other stroke of a glyph (see MangaImageDecoder). The extra
-            // edge contrast is what keeps 3D text readable.
+            // every other stroke of a glyph. The extra edge contrast is what
+            // keeps 3D text readable.
             scaled = MangaImageDecoder.scaleFiltered(source, outW, outH);
             if (scaled == null || scaled.isRecycled()) {
                 scaled = source;
@@ -105,232 +105,132 @@ public final class Manga3DConverter {
         if (scaled != source) {
             scaled.recycle();
         }
-
-        final int dw = depth.width;
-        final int dh = depth.height;
-        // A per-pixel depth estimate carries noise, and a ViT backbone adds a
-        // blocky, 14-px-quantised contour on top of it. Both become blocky
-        // parallax, which the eye sees as a *dotted* line following the
-        // silhouette. Two binomial passes soften the contour without moving
-        // it: the blur is symmetric, so the depth step stays where it was.
-        final float[] d = blurDepth(depth.data, dw, dh);
-        final float invOutW = 1f / Math.max(1, outW - 1);
-        final float invOutH = 1f / Math.max(1, outH - 1);
-        final float easeSpan = Math.max(1e-4f, EDGE_EASE);
-        // Output columns -> depth-map columns.
-        final float depthScale = (dw - 1) / (float) Math.max(1, outW - 1);
-
-        Bitmap left = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
-        Bitmap right = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
-        final int[] outL = new int[outW * outH];
-        final int[] outR = new int[outW * outH];
-
-        // Per-row scratch: the two offset fields and the sampled depth, all in
-        // output columns so the smoothing and the colour tap can index them
-        // directly.
-        final float[] offL = new float[outW];
-        final float[] offR = new float[outW];
-        final float[] dRow = new float[outW];
-
-        for (int y = 0; y < outH; y++) {
-            final float v = y * invOutH;
-            final float fy = v * (dh - 1);
-            final int y0 = (int) fy;
-            final int y1 = Math.min(dh - 1, y0 + 1);
-            final float ty = fy - y0;
-            final int rowA = y0 * dw;
-            final int rowB = y1 * dw;
-            final int row = y * outW;
-
-            for (int x = 0; x < outW; x++) {
-                final float u = x * invOutW;
-                final float fx = u * (dw - 1);
-                final int x0 = (int) fx;
-                final int x1 = Math.min(dw - 1, x0 + 1);
-                final float tx = fx - x0;
-                final float d0 = (d[rowA + x0] * (1 - tx) + d[rowA + x1] * tx) * (1 - ty)
-                        + (d[rowB + x0] * (1 - tx) + d[rowB + x1] * tx) * ty;
-                dRow[x] = d0;
-                // Ease the offset back to the screen plane at both edges: a
-                // hard cut-off there would slice protruding objects in half.
-                float edge = Math.min(u / easeSpan, (1f - u) / easeSpan);
-                if (edge > 1f) {
-                    edge = 1f;
-                }
-                if (edge < 0f) {
-                    edge = 0f;
-                }
-                edge = edge * edge * (3f - 2f * edge);
-                final float dd = (d0 - convergence) * strength * outW * edge;
-                if (dd == 0f) {
-                    offL[x] = 0f;
-                    offR[x] = 0f;
-                    continue;
-                }
-                // Left eye samples to the left, right eye to the right; each
-                // offset is guarded on its own because the sample that has to
-                // be shortened differs per eye.
-                offL[x] = guard(fx, fy, dw, dh, d, d0, -dd, depthScale);
-                offR[x] = guard(fx, fy, dw, dh, d, d0, dd, depthScale);
-            }
-
-            // Smoothing only ever blends neighbours of the same object, so a
-            // contour keeps its crisp offset jump while the noise inside one
-            // object stops flickering pixel by pixel.
-            for (int pass = 0; pass < SMOOTH_PASSES; pass++) {
-                smoothOffsets(offL, dRow, outW);
-                smoothOffsets(offR, dRow, outW);
-            }
-
-            for (int x = 0; x < outW; x++) {
-                final int idx = row + x;
-                final float l = offL[x];
-                final float r = offR[x];
-                outL[idx] = l == 0f ? pixels[idx]
-                        : sampleRow(pixels, dRow, outW, row, x + l, dRow[x]);
-                outR[idx] = r == 0f ? pixels[idx]
-                        : sampleRow(pixels, dRow, outW, row, x + r, dRow[x]);
-            }
+        final float[] near = resampleDepth(depth, outW, outH);
+        if (near == null) {
+            return null;
         }
-        left.setPixels(outL, 0, outW, 0, 0, outW, outH);
-        right.setPixels(outR, 0, outW, 0, 0, outW, outH);
-        Log.d(TAG, "stereo " + outW + "x" + outH + " in "
+
+        Bitmap left = composeEye(pixels, near, null, outW, outH, 0, strength, convergence);
+        Bitmap right = composeEye(pixels, near, null, outW, outH, 1, strength, convergence);
+        if (left == null || right == null) {
+            return null;
+        }
+        Log.d(TAG, "reproject " + outW + "x" + outH + " k=" + strength
+                + " conv=" + convergence + " in "
                 + (System.currentTimeMillis() - start) + " ms");
         return new Bitmap[]{left, right};
     }
 
     /**
-     * Longest offset, in output pixels, whose sample still lands on content of
-     * the same depth as the pixel being filled.
+     * Renders one eye. Shared with {@link Manga3DCutout}, which hands in a
+     * per-layer depth field instead of the raw one.
      *
-     * <p>Zero is always safe (it is the pixel itself), so a bisection between
-     * zero and the full parallax always converges - and unlike the old
-     * "multiply by 0.45 a few times" it returns every value in between, which
-     * is what keeps the contour smooth instead of dashed.
-     *
-     * @param fx         depth-map column of the output pixel
-     * @param depthScale output columns -> depth-map columns
-     * @param sample     offset as applied to the *sample* position (already
-     *                   signed for this eye)
+     * @param eye 0 = left, 1 = right
      */
-    private static float guard(float fx, float fy, int dw, int dh, float[] d,
-                               float d0, float sample, float depthScale) {
-        final float mag = Math.abs(sample);
-        if (mag < 0.5f) {
-            return sample;
+    static Bitmap composeEye(int[] pixels, float[] near, float[] alpha,
+                             int outW, int outH, int eye,
+                             float strength, float convergence) {
+        final float[] out = new float[1];
+        final int[] dst = new int[outW * outH];
+        if (!composeInto(dst, pixels, near, alpha, outW, outH, eye, strength, convergence, out)) {
+            return null;
         }
-        final float dir = sample < 0f ? -1f : 1f;
-        if (isSafe(d, dw, dh, fx + sample * depthScale, fy, d0)) {
-            return sample;
-        }
-        float lo = 0f;
-        float hi = mag;
-        for (int step = 0; step < BISECT_STEPS; step++) {
-            final float mid = 0.5f * (lo + hi);
-            if (isSafe(d, dw, dh, fx + dir * mid * depthScale, fy, d0)) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        return dir * lo;
+        Bitmap bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+        bmp.setPixels(dst, 0, outW, 0, 0, outW, outH);
+        return bmp;
     }
 
-    /** True when the depth under the sample point is not ahead of the pixel
-     *  being filled by more than one silhouette step. */
-    private static boolean isSafe(float[] d, int dw, int dh, float sx, float fy,
-                                  float d0) {
-        if (sx <= 0f || sx >= dw - 1) {
-            // The tap is clamped to the border: nothing can be invaded.
-            return true;
+    /**
+     * The whole per-eye pass, into a caller-owned buffer.
+     *
+     * <p>One row at a time: the near field of the row is read once, the display
+     * position of every source column is accumulated into a monotone table, and
+     * then a single left-to-right sweep inverts that table. Two pointers make
+     * the inversion linear, so the pass costs one depth read and one colour tap
+     * per output pixel per eye.
+     */
+    static boolean composeInto(int[] dst, int[] pixels, float[] near, float[] alpha,
+                               int outW, int outH, int eye,
+                               float strength, float convergence, float[] stats) {
+        final int n = outW * outH;
+        if (pixels.length < n || near.length < n) {
+            return false;
         }
-        return depthBilinear(d, dw, dh, sx, fy) <= d0 + DEPTH_EDGE;
-    }
+        // Left eye: near content moves right, in front of the screen (the
+        // reference's `side = view == 0 ? 1 : -1`).
+        final float side = eye == 0 ? 1f : -1f;
+        final float k = strength * (outW - 1);
+        final float conv = convergence;
+        final float easeSpan = Math.max(1e-4f, EDGE_EASE);
+        final float invW = 1f / Math.max(1, outW - 1);
 
-    /** 3-tap smoothing of one offset field, skipping neighbours that belong to
-     *  a different depth plane so silhouettes keep their step. */
-    private static void smoothOffsets(float[] off, float[] depthRow, int n) {
-        final float limit = DEPTH_EDGE * 2f;
-        float prev = off[0];
-        for (int x = 0; x < n; x++) {
-            final float cur = off[x];
-            float sum = cur * 2f;
-            float weight = 2f;
-            if (x > 0 && Math.abs(depthRow[x - 1] - depthRow[x]) <= limit) {
-                sum += prev;
-                weight += 1f;
+        final float[] disp = new float[outW];
+        float peak = 0f;
+
+        for (int y = 0; y < outH; y++) {
+            final int row = y * outW;
+            // Source column -> display column, forced monotone. A depth step
+            // can put two neighbouring sources in the wrong order; the mapping
+            // the reference bisects is monotone by construction there, and a
+            // non-monotone table would invert to a fold.
+            float prev = -1e9f;
+            for (int x = 0; x < outW; x++) {
+                final float u = x * invW;
+                // Ease to the screen plane at the borders so the page edge is
+                // continuous (see EDGE_EASE).
+                float edge = Math.min(u / easeSpan, (1f - u) / easeSpan);
+                if (edge > 1f) {
+                    edge = 1f;
+                } else if (edge < 0f) {
+                    edge = 0f;
+                }
+                edge = edge * edge * (3f - 2f * edge);
+                float d = near[row + x];
+                final float shift = side * (d - conv) * k * edge;
+                float p = x + shift;
+                if (p < prev) {
+                    p = prev;
+                }
+                prev = p;
+                disp[x] = p;
+                final float mag = Math.abs(shift);
+                if (mag > peak) {
+                    peak = mag;
+                }
             }
-            if (x < n - 1 && Math.abs(depthRow[x + 1] - depthRow[x]) <= limit) {
-                sum += off[x + 1];
-                weight += 1f;
-            }
-            off[x] = sum / weight;
-            prev = cur;
-        }
-    }
-
-    /** Bilinear depth read, clamped at the borders. */
-    private static float depthBilinear(float[] d, int dw, int dh, float fx, float fy) {
-        int x0 = (int) fx;
-        int y0 = (int) fy;
-        if (x0 < 0) {
-            x0 = 0;
-        } else if (x0 > dw - 2) {
-            x0 = Math.max(0, dw - 2);
-        }
-        if (y0 < 0) {
-            y0 = 0;
-        } else if (y0 > dh - 2) {
-            y0 = Math.max(0, dh - 2);
-        }
-        final int x1 = Math.min(dw - 1, x0 + 1);
-        final int y1 = Math.min(dh - 1, y0 + 1);
-        final float tx = Math.max(0f, Math.min(1f, fx - x0));
-        final float ty = Math.max(0f, Math.min(1f, fy - y0));
-        final int r0 = y0 * dw;
-        final int r1 = y1 * dw;
-        return (d[r0 + x0] * (1 - tx) + d[r0 + x1] * tx) * (1 - ty)
-                + (d[r1 + x0] * (1 - tx) + d[r1 + x1] * tx) * ty;
-    }
-
-    /** Two binomial 3x3 passes with clamped borders. */
-    private static float[] blurDepth(float[] src, int w, int h) {
-        return blurOnce(blurOnce(src, w, h), w, h);
-    }
-
-    private static float[] blurOnce(float[] src, int w, int h) {
-        final float[] tmp = new float[src.length];
-        final float[] out = new float[src.length];
-        for (int y = 0; y < h; y++) {
-            final int row = y * w;
-            for (int x = 0; x < w; x++) {
-                final int l = row + Math.max(0, x - 1);
-                final int r = row + Math.min(w - 1, x + 1);
-                tmp[row + x] = (src[l] + 2f * src[row + x] + src[r]) * 0.25f;
-            }
-        }
-        for (int y = 0; y < h; y++) {
-            final int row = y * w;
-            final int up = Math.max(0, y - 1) * w;
-            final int dn = Math.min(h - 1, y + 1) * w;
-            for (int x = 0; x < w; x++) {
-                out[row + x] = (tmp[up + x] + 2f * tmp[row + x] + tmp[dn + x]) * 0.25f;
+            // Invert: for every output column find the source column whose
+            // display position is at or before it, then interpolate.
+            int lo = 0;
+            for (int x = 0; x < outW; x++) {
+                while (lo < outW - 2 && disp[lo + 1] <= x) {
+                    lo++;
+                }
+                final float d0 = disp[lo];
+                final float d1 = disp[lo + 1];
+                float t = (d1 - d0) > 1e-5f ? (x - d0) / (d1 - d0) : 0f;
+                if (t < 0f) {
+                    t = 0f;
+                } else if (t > 1f) {
+                    t = 1f;
+                }
+                final float s = lo + t;
+                dst[row + x] = sampleRow(pixels, row, outW, s);
             }
         }
-        return out;
+        if (stats != null && stats.length > 0) {
+            stats[0] = peak;
+        }
+        return true;
     }
 
     /**
      * Horizontal bilinear tap inside one row, clamped at the borders.
      *
-     * <p>[depthRow] holds the depth of every output pixel of this row. When the
-     * two texels around the tap sit on different objects their average is a
-     * colour that exists nowhere in the artwork - a light seam right on the
-     * contour, which at half-width compositing reads as a dotted line. In that
-     * case the nearer texel is returned unchanged.
+     * <p>The reference samples its texture the same way. Unlike a forward warp
+     * there is no second object to blend in: the inverse mapping already chose
+     * the one source point that belongs at this output pixel.
      */
-    private static int sampleRow(int[] pixels, float[] depthRow, int width,
-                                 int row, float sx, float d0) {
+    static int sampleRow(int[] pixels, int row, int width, float sx) {
         if (sx <= 0f) {
             return pixels[row];
         }
@@ -340,15 +240,12 @@ public final class Manga3DConverter {
         final int x0 = (int) sx;
         final float t = sx - x0;
         final int c0 = pixels[row + x0];
-        if (t <= 0.001f) {
+        if (t <= 0.002f) {
             return c0;
         }
         final int c1 = pixels[row + x0 + 1];
-        if (Math.abs(depthRow[x0] - d0) > DEPTH_EDGE
-                || Math.abs(depthRow[x0 + 1] - d0) > DEPTH_EDGE) {
-            // Mixed foreground/background: keep the sharper of the two.
-            return Math.abs(depthRow[x0] - d0) <= Math.abs(depthRow[x0 + 1] - d0)
-                    ? c0 : c1;
+        if (t >= 0.998f) {
+            return c1;
         }
         final int a0 = (c0 >>> 24) & 0xFF;
         final int a1 = (c1 >>> 24) & 0xFF;
@@ -365,13 +262,75 @@ public final class Manga3DConverter {
         return (a << 24) | (r << 16) | (g << 8) | b;
     }
 
-    /** Maps the 10..100 setting onto a safe parallax range. */
+    /**
+     * Bilinear depth resample to the eye size, clamped at the borders.
+     *
+     * <p>One binomial pass along each axis afterwards: a ViT depth backbone
+     * quantises its overview to 14-pixel patches, and that blockiness becomes
+     * blocky parallax, which the eye reads as a dotted line following every
+     * silhouette. The blur is symmetric, so the contour stays where it was.
+     */
+    static float[] resampleDepth(Manga3DDepth.Depth depth, int w, int h) {
+        final int dw = depth.width;
+        final int dh = depth.height;
+        if (dw < 2 || dh < 2) {
+            return null;
+        }
+        final float[] src = depth.data;
+        final float[] out = new float[w * h];
+        final float sx = (dw - 1) / (float) Math.max(1, w - 1);
+        final float sy = (dh - 1) / (float) Math.max(1, h - 1);
+        for (int y = 0; y < h; y++) {
+            final float fy = y * sy;
+            int y0 = (int) fy;
+            if (y0 > dh - 2) {
+                y0 = dh - 2;
+            }
+            final int y1 = y0 + 1;
+            final float ty = Math.max(0f, Math.min(1f, fy - y0));
+            final int rowA = y0 * dw;
+            final int rowB = y1 * dw;
+            final int row = y * w;
+            for (int x = 0; x < w; x++) {
+                final float fx = x * sx;
+                int x0 = (int) fx;
+                if (x0 > dw - 2) {
+                    x0 = dw - 2;
+                }
+                final int x1 = x0 + 1;
+                final float tx = Math.max(0f, Math.min(1f, fx - x0));
+                final float a = src[rowA + x0] * (1 - tx) + src[rowA + x1] * tx;
+                final float b = src[rowB + x0] * (1 - tx) + src[rowB + x1] * tx;
+                out[row + x] = a * (1 - ty) + b * ty;
+            }
+        }
+        if (w >= 3) {
+            final float[] tmp = new float[out.length];
+            for (int y = 0; y < h; y++) {
+                final int row = y * w;
+                for (int x = 0; x < w; x++) {
+                    final int l = row + Math.max(0, x - 1);
+                    final int r = row + Math.min(w - 1, x + 1);
+                    tmp[row + x] = (out[l] + 2f * out[row + x] + out[r]) * 0.25f;
+                }
+                System.arraycopy(tmp, row, out, row, w);
+            }
+        }
+        return out;
+    }
+
+    /** Maps the 10..100 setting onto the parallax range.
+     *
+     * <p>50 % is the reference player's own calibration
+     * ({@link #BASE_PARALLAX}), so the default position of the slider means the
+     * same thing here. The reference exposes no upper end, but its shaders
+     * multiply the calibrated shift by a plain {@code depth_strength}, so twice
+     * that figure at 100 % is the natural extension. Because each eye is solved
+     * independently, the doubled range still shows no ghosting - it only reads
+     * as a deeper stage.
+     */
     public static float strengthFromPercent(int percent) {
         int p = Math.max(10, Math.min(100, percent));
-        // 10% -> 0.004 (barely there), 55% -> 0.024 (natural), 100% -> 0.045.
-        // The top used to be 0.036, only 1.7x the default, which on a page with
-        // a narrow depth range was hard to tell apart from the middle of the
-        // slider; the extra headroom is what makes the control readable.
-        return 0.004f + (p - 10) / 90f * 0.041f;
+        return BASE_PARALLAX * (p / 50f);
     }
 }

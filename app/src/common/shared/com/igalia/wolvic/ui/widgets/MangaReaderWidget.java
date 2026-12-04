@@ -207,7 +207,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     /** Peak parallax as a fraction of the page width. */
     private float m3dStrength;
     /** Depth that sits exactly on the screen plane. */
-    private float m3dConvergence = 0.55f;
+    private float m3dConvergence = Manga3DConverter.CONVERGENCE;
     /** Pages ahead converted in the background, independent from 2D preload. */
     private int m3dPreload;
     /** Per page {left, right} eye images, keyed by page index. */

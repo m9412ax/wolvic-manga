@@ -38,19 +38,26 @@ public final class Manga3DCutout {
     private static final String TAG = "Manga3D";
 
     /**
-     * Subject parallax, relative to the warp mode's scale.
+     * How far the subject's own depth is lifted towards the viewer.
      *
-     * <p>A warp spreads its disparity over the whole depth range, so 50 % is a
-     * gentle nudge; a cut-out puts the entire separation between two planes,
-     * and it only reads as "a sheet floating in front" once the disparity is
-     * around two degrees. 2.4 puts 50 % at that point on a page filling the
-     * view, and 100 % at a deliberately punchy three and a half.
+     * <p>This is the whole difference between "a flat sheet floating in front"
+     * and "a body standing out of the page". The first version moved the
+     * cut-out as one rigid block, so every pixel of the subject had the same
+     * parallax and the brain read a card. Here the subject keeps its internal
+     * depth gradient - only the layer as a whole is brought forward:
+     *
+     * <pre>  near' = LIFT + (1 - LIFT) * near</pre>
+     *
+     * <p>At 0.42 the nearest part of the subject lands on 1.0 while a part at
+     * 0.6 lands on 0.77, so 58 % of the original gradient survives and the
+     * figure still has volume. Because each eye is solved independently from
+     * that volume, the result is a solid object rather than two copies of a
+     * flat one - which is also why it can be pushed this hard without ghosting.
      */
-    private static final float GAIN_SUBJECT = 2.40f;
+    private static final float SUBJECT_LIFT = 0.42f;
 
-    /** The background drifts back a little, just enough that the gap between
-     *  the two layers reads as distance rather than as an offset. */
-    private static final float GAIN_BACKGROUND = 1.00f;
+    /** The background keeps its own gradient; a pale sky must not flatten. */
+    private static final float BACKGROUND_GAIN = 1.00f;
 
     /** Depth above the background plane that counts as "not background". */
     private static final float MASK_MARGIN = 0.085f;
@@ -92,7 +99,7 @@ public final class Manga3DCutout {
             scaled.recycle();
         }
 
-        final float[] dep = resampleDepth(depth, outW, outH);
+        final float[] dep = Manga3DConverter.resampleDepth(depth, outW, outH);
         if (dep == null) {
             return null;
         }
@@ -191,69 +198,34 @@ public final class Manga3DCutout {
         final byte[] alpha = buildAlpha(mask, pixels, outW, outH);
         final int[] background = inpaint(pixels, mask, outW, outH);
 
-        // The subject is displaced as a whole, rounded to an integer so the
-        // cutout is copied - never resampled. One pixel of quantisation is
-        // invisible; bilinear filtering of a whole page of line art is not.
-        final float near = Math.max(0.12f, subjectLevel - convergence);
-        final float far = bgLevel - convergence;
-        // Capped so an extreme setting cannot push the subject most of the
-        // way off the page: past ~6 % of the width the two eyes stop fusing.
-        final float fgPx = Math.min(0.062f * outW,
-                near * strength * outW * GAIN_SUBJECT);
-        final int dxFg = Math.round(fgPx);
-        final float dxBgF = far * strength * outW * GAIN_BACKGROUND;
+        // Two depth fields, one per layer. The subject's gradient is lifted
+        // towards the viewer but not flattened (see SUBJECT_LIFT); the fill
+        // behind it sits at the background plane so the gap it uncovers does
+        // not slide around with the scenery.
+        final float[] nearFg = new float[n];
+        final float[] nearBg = new float[n];
+        for (int i = 0; i < n; i++) {
+            final float d = dep[i];
+            nearFg[i] = SUBJECT_LIFT + (1f - SUBJECT_LIFT) * d;
+            nearBg[i] = (alpha[i] & 0xFF) != 0 ? bgLevel
+                    : Math.min(1f, bgLevel + (d - bgLevel) * BACKGROUND_GAIN);
+        }
 
         Bitmap left = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
         Bitmap right = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
         final int[] out = new int[n];
-        compose(out, pixels, background, alpha, outW, outH, dxFg, dxBgF);
+        composeLayers(out, pixels, background, nearFg, nearBg, alpha, outW, outH, 0,
+                strength, convergence);
         left.setPixels(out, 0, outW, 0, 0, outW, outH);
-        compose(out, pixels, background, alpha, outW, outH, -dxFg, -dxBgF);
+        composeLayers(out, pixels, background, nearFg, nearBg, alpha, outW, outH, 1,
+                strength, convergence);
         right.setPixels(out, 0, outW, 0, 0, outW, outH);
 
         Log.i(TAG, "cutout " + outW + "x" + outH + " subject=" + subjectCount
                 + " px level=" + subjectLevel + " bg=" + bgLevel
-                + " dx=" + dxFg + "/" + dxBgF
+                + " lift=" + SUBJECT_LIFT
                 + " in " + (System.currentTimeMillis() - start) + " ms");
         return new Bitmap[]{left, right};
-    }
-
-    /** Bilinear depth resample to the eye size, clamped at the borders. */
-    private static float[] resampleDepth(Manga3DDepth.Depth depth, int w, int h) {
-        final int dw = depth.width;
-        final int dh = depth.height;
-        if (dw < 2 || dh < 2) {
-            return null;
-        }
-        final float[] src = depth.data;
-        final float[] out = new float[w * h];
-        final float sx = (dw - 1) / (float) Math.max(1, w - 1);
-        final float sy = (dh - 1) / (float) Math.max(1, h - 1);
-        for (int y = 0; y < h; y++) {
-            final float fy = y * sy;
-            int y0 = (int) fy;
-            if (y0 > dh - 2) {
-                y0 = dh - 2;
-            }
-            final int y1 = y0 + 1;
-            final float ty = Math.max(0f, Math.min(1f, fy - y0));
-            final int rowA = y0 * dw;
-            final int rowB = y1 * dw;
-            final int row = y * w;
-            for (int x = 0; x < w; x++) {
-                final float fx = x * sx;
-                int x0 = (int) fx;
-                if (x0 > dw - 2) {
-                    x0 = dw - 2;
-                }
-                final int x1 = x0 + 1;
-                final float tx = Math.max(0f, Math.min(1f, fx - x0));
-                final float a = src[rowA + x0] * (1 - tx) + src[rowA + x1] * tx;
-                final float b = src[rowB + x0] * (1 - tx) + src[rowB + x1] * tx;
-                out[row + x] = a * (1 - ty) + b * ty;
-            }
-        }
-        return out;
     }
 
     /** @return how many pixels the threshold selected. */
@@ -628,47 +600,104 @@ public final class Manga3DCutout {
     }
 
     /**
-     * Mixes the displaced background with the rigidly displaced subject.
+     * Renders one eye from the two layers.
      *
-     * @param dx   subject offset in pixels (integer: no resampling)
-     * @param dxBg background offset (fractional: it is soft anyway)
+     * <p>Each layer is reprojected on its own, with the same inverse solve the
+     * flat path uses ({@link Manga3DConverter#composeInto}). Two separate
+     * solves matter: the subject's mapping and the fill's mapping have
+     * different slopes, so a single shared field would either drag the fill
+     * along with the subject or let the subject's silhouette leak into the
+     * background gradient. Blending afterwards, in the output frame, keeps the
+     * contour exactly where the matte put it.
+     *
+     * <p>This replaces the old rigid whole-layer translate. That version kept
+     * the cut-out pixel-exact, which sounds ideal, but it also removed every
+     * internal depth difference: the subject then had one single parallax and
+     * read as a printed card, no matter how far it floated. Solving the depth
+     * of the subject again - at a lifted level - restores the volume while the
+     * per-eye solve keeps the edges clean.
      */
-    private static void compose(int[] out, int[] pixels, int[] background,
-                                byte[] alpha, int w, int h, int dx, float dxBg) {
-        for (int y = 0; y < h; y++) {
-            final int row = y * w;
-            for (int x = 0; x < w; x++) {
-                final int s = row + x;
-                // Background: sample with a fractional horizontal shift and
-                // clamp at the page border so nothing goes black.
-                float sx = x - dxBg;
-                if (sx < 0f) {
-                    sx = 0f;
-                } else if (sx > w - 1) {
-                    sx = w - 1;
-                }
-                final int bx = (int) sx;
-                final float bt = sx - bx;
-                final int c0 = background[row + bx];
-                final int bg = bt < 0.004f || bx >= w - 1 ? c0
-                        : lerpColor(c0, background[row + bx + 1], bt);
+    private static void composeLayers(int[] out, int[] pixels, int[] background,
+                                      float[] nearFg, float[] nearBg, byte[] alpha,
+                                      int outW, int outH, int eye,
+                                      float strength, float convergence) {
+        final float side = eye == 0 ? 1f : -1f;
+        final float k = strength * (outW - 1);
+        final float easeSpan = 0.03f;
+        final float invW = 1f / Math.max(1, outW - 1);
+        final float[] fgDisp = new float[outW];
+        final float[] bgDisp = new float[outW];
 
-                final int fx = x - dx;
-                int a = 0;
-                int fg = 0;
-                if (fx >= 0 && fx < w) {
-                    a = alpha[row + fx] & 0xFF;
-                    fg = pixels[row + fx];
+        for (int y = 0; y < outH; y++) {
+            final int row = y * outW;
+            float lastFg = -1e9f;
+            float lastBg = -1e9f;
+            for (int x = 0; x < outW; x++) {
+                final float u = x * invW;
+                float edge = Math.min(u / easeSpan, (1f - u) / easeSpan);
+                if (edge > 1f) {
+                    edge = 1f;
+                } else if (edge < 0f) {
+                    edge = 0f;
                 }
-                if (a == 0) {
-                    out[s] = bg;
-                } else if (a == 255) {
-                    out[s] = fg;
-                } else {
-                    out[s] = lerpColor(bg, fg, a / 255f);
+                edge = edge * edge * (3f - 2f * edge);
+                final int i = row + x;
+
+                float pf = x + side * (nearFg[i] - convergence) * k * edge;
+                if (pf < lastFg) {
+                    pf = lastFg;
                 }
+                lastFg = pf;
+                fgDisp[x] = pf;
+
+                float pb = x + side * (nearBg[i] - convergence) * k * edge;
+                if (pb < lastBg) {
+                    pb = lastBg;
+                }
+                lastBg = pb;
+                bgDisp[x] = pb;
+            }
+
+            int loFg = 0;
+            int loBg = 0;
+            for (int x = 0; x < outW; x++) {
+                while (loFg < outW - 2 && fgDisp[loFg + 1] <= x) {
+                    loFg++;
+                }
+                while (loBg < outW - 2 && bgDisp[loBg + 1] <= x) {
+                    loBg++;
+                }
+                final float sFg = invert(fgDisp, loFg, x);
+                final float sBg = invert(bgDisp, loBg, x);
+
+                final int bg = Manga3DConverter.sampleRow(background, row, outW, sBg);
+                // The matte travels with the subject: sampling it at the
+                // subject's own source column keeps the feathered rim attached
+                // to the outline instead of smearing over the fill.
+                final int sFgI = (int) sFg;
+                final float aT = sFg - sFgI;
+                final int a0 = alpha[row + sFgI] & 0xFF;
+                final int a1 = sFgI + 1 < outW ? alpha[row + sFgI + 1] & 0xFF : a0;
+                final float av = (a0 + (a1 - a0) * aT) / 255f;
+                final int fg = Manga3DConverter.sampleRow(pixels, row, outW, sFg);
+                out[row + x] = av <= 0.004f ? bg
+                        : (av >= 0.996f ? fg : lerpColor(bg, fg, av));
             }
         }
+    }
+
+    /** Interpolated source column for output column [x], given the monotone
+     *  display table and a cursor already advanced to the bracket. */
+    private static float invert(float[] disp, int lo, int x) {
+        final float d0 = disp[lo];
+        final float d1 = disp[lo + 1];
+        float t = (d1 - d0) > 1e-5f ? (x - d0) / (d1 - d0) : 0f;
+        if (t < 0f) {
+            t = 0f;
+        } else if (t > 1f) {
+            t = 1f;
+        }
+        return lo + t;
     }
 
     private static int lerpColor(int a, int b, float t) {
