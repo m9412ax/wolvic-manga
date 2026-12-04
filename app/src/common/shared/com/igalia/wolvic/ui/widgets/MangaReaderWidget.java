@@ -222,6 +222,8 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             | Paint.DITHER_FLAG);
     /** Logged once so a missing model does not spam the reader log. */
     private boolean m3dWarned;
+    private boolean mStereoGeomLogged;
+    private int m3dDumps;
     /** Throttles the continuous-mode stereo refresh to once per ~8 frames. */
     private long mLastStrip3dAt;
     /** Tray-opened panel: switch, quality pair and parallax percentage. */
@@ -2527,6 +2529,21 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         }
         m3dEyes = eyes;
         mStereoDraw = true;
+        if (eyes[0] != null) {
+            Log.i(TAG, "apply3d index=" + index + " eye="
+                    + eyes[0].getWidth() + "x" + eyes[0].getHeight()
+                    + " display=" + mDisplayWidth + "x" + mDisplayHeight
+                    + " view=" + getWidth() + "x" + getHeight()
+                    + " layerOn=" + mStereoLayerOn);
+        }
+        if (m3dDumps < 2) {
+            m3dDumps++;
+            File dir = getContext().getExternalFilesDir(null);
+            if (dir != null) {
+                dump3d(eyes[0], dir, "3d_eye_left.png");
+                dump3d(eyes[1], dir, "3d_eye_right.png");
+            }
+        }
         // The page is painted by dispatchDraw so the two passes can use
         // different eye images; the ImageView must not paint over them.
         if (mPageImage != null) {
@@ -2534,6 +2551,29 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         }
         setStereoLayer(true);
         invalidate();
+    }
+
+    /** Writes an eye image to app storage so the conversion can be inspected
+     *  without the headset (diagnostic only, first two pages). */
+    private static void dump3d(Bitmap aBitmap, File aDir, String aName) {
+        if (aBitmap == null || aBitmap.isRecycled()) {
+            return;
+        }
+        try {
+            final int w = Math.min(480, aBitmap.getWidth());
+            final int h = Math.max(1, aBitmap.getHeight() * w / Math.max(1, aBitmap.getWidth()));
+            Bitmap small = Bitmap.createScaledBitmap(aBitmap, w, h, true);
+            File out = new File(aDir, aName);
+            try (java.io.FileOutputStream stream = new java.io.FileOutputStream(out)) {
+                small.compress(Bitmap.CompressFormat.PNG, 90, stream);
+            }
+            if (small != aBitmap) {
+                small.recycle();
+            }
+            Log.i(TAG, "3d dump " + out.getAbsolutePath() + " " + w + "x" + h);
+        } catch (Throwable t) {
+            Log.w(TAG, "3d dump failed", t);
+        }
     }
 
     private static void recycleEyes(Bitmap[] eyes) {
@@ -2803,6 +2843,20 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             super.dispatchDraw(canvas);
             return;
         }
+        // Nothing to paint yet (no eye images, or the page size is not known
+        // during a turn). Painting blank halves reads as a black screen, so
+        // stay on the plain page until the conversion lands.
+        if (!strip && (m3dEyes == null || m3dEyes[0] == null || m3dEyes[0].isRecycled()
+                || mDisplayWidth <= 0 || mDisplayHeight <= 0)) {
+            if (mPageImage != null && mPageImage.getVisibility() != View.VISIBLE) {
+                mPageImage.setVisibility(View.VISIBLE);
+            }
+            if (mStereoLayerOn) {
+                setStereoLayer(false);
+            }
+            super.dispatchDraw(canvas);
+            return;
+        }
         final int w = getWidth();
         final int h = getHeight();
         if (w < 4 || h < 4) {
@@ -2810,6 +2864,15 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             return;
         }
         final int half = w / 2;
+        if (!mStereoGeomLogged) {
+            mStereoGeomLogged = true;
+            Log.i(TAG, "stereo draw view=" + w + "x" + h + " half=" + half
+                    + " display=" + mDisplayWidth + "x" + mDisplayHeight
+                    + " eye=" + (m3dEyes != null && m3dEyes[0] != null
+                        ? m3dEyes[0].getWidth() + "x" + m3dEyes[0].getHeight() : "none")
+                    + " strip=" + strip
+                    + " imageVis=" + (mPageImage != null ? mPageImage.getVisibility() : -1));
+        }
         for (int eye = 0; eye < 2; eye++) {
             canvas.save();
             canvas.clipRect(eye * half, 0, eye * half + half, h);

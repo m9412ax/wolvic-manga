@@ -1584,10 +1584,14 @@ BrowserWorld::SetWidgetStereo(int32_t aHandle, bool aStereo) {
     layer->SetTextureRect(device::Eye::Left, device::EyeRect(0.0f, 0.0f, 0.5f, 1.0f));
     layer->SetTextureRect(device::Eye::Right, device::EyeRect(0.5f, 0.0f, 0.5f, 1.0f));
     layer->SetUseSameLayerForBothEyes(false);
+    VRB_LOG("SetWidgetStereo handle=%d stereo=1 world=%.3fx%.3f same=%d",
+            aHandle, layer->GetWorldWidth(), layer->GetWorldHeight(),
+            layer->GetUseSameLayerForBothEyes() ? 1 : 0);
   } else {
     layer->SetTextureRect(device::Eye::Left, device::EyeRect(0.0f, 0.0f, 1.0f, 1.0f));
     layer->SetTextureRect(device::Eye::Right, device::EyeRect(0.0f, 0.0f, 1.0f, 1.0f));
     layer->SetUseSameLayerForBothEyes(true);
+    VRB_LOG("SetWidgetStereo handle=%d stereo=0 same=1", aHandle);
   }
 }
 
