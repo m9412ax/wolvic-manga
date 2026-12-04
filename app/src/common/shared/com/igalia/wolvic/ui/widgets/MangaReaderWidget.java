@@ -29,6 +29,7 @@ import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.animation.AlphaAnimation;
 import android.view.animation.Animation;
 import android.view.animation.TranslateAnimation;
@@ -224,6 +225,14 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private boolean m3dWarned;
     private boolean mStereoGeomLogged;
     private int m3dDumps;
+    /** Direct parent of the page ImageView: the stereo pass paints right above
+     *  it, because readerRoot's opaque background is a child that would
+     *  otherwise cover anything drawn on the widget canvas itself. */
+    private View mPageStage;
+    /** Draws the current eye image; a real child so it lands in the right
+     *  z-order instead of being hidden behind readerRoot's background. */
+    private View mStereoView;
+    private boolean mWidgetDumped;
     /** Throttles the continuous-mode stereo refresh to once per ~8 frames. */
     private long mLastStrip3dAt;
     /** Tray-opened panel: switch, quality pair and parallax percentage. */
@@ -462,6 +471,15 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         mStage = findViewById(R.id.pageStage);
         mGotoDialog = findViewById(R.id.gotoDialog);
         mPageImage = findViewById(R.id.pageImage);
+        mPageStage = findViewById(R.id.pageStage);
+        if (mPageStage instanceof ViewGroup) {
+            // Sits directly above the page ImageView, so it covers the backdrop
+            // but stays under the overlays (counter, panels, drag bar).
+            mStereoView = new StereoLayerView(getContext());
+            mStereoView.setVisibility(View.GONE);
+            ((ViewGroup) mPageStage).addView(mStereoView, 1,
+                    new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
+        }
         mVideoTexture = findViewById(R.id.videoTexture);
         mPageCounter = findViewById(R.id.pageCounter);
         mHint = findViewById(R.id.readerHint);
@@ -2440,6 +2458,9 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         if (mPageImage != null && mPageImage.getVisibility() != View.VISIBLE) {
             mPageImage.setVisibility(View.VISIBLE);
         }
+        if (mStereoView != null && mStereoView.getVisibility() != View.GONE) {
+            mStereoView.setVisibility(View.GONE);
+        }
         setStereoLayer(false);
         if (!mDestroyed) {
             invalidate();
@@ -2549,8 +2570,14 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         if (mPageImage != null) {
             mPageImage.setVisibility(View.INVISIBLE);
         }
+        if (mStereoView != null) {
+            mStereoView.setVisibility(View.VISIBLE);
+        }
         setStereoLayer(true);
         invalidate();
+        if (!mWidgetDumped) {
+            postDelayed(this::dumpWidgetOnce, 500);
+        }
     }
 
     /** Writes an eye image to app storage so the conversion can be inspected
@@ -2788,18 +2815,10 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     }
 
     /** Offset of the page ImageView inside this widget, for manual painting. */
+    /** Page offset inside the stereo paints' canvas, whose origin is pageStage. */
     private void pageImageOffset(float[] out) {
-        float x = 0f;
-        float y = 0f;
-        View v = mPageImage;
-        while (v != null && v != this) {
-            x += v.getLeft();
-            y += v.getTop();
-            android.view.ViewParent p = v.getParent();
-            v = (p instanceof View) ? (View) p : null;
-        }
-        out[0] = x;
-        out[1] = y;
+        out[0] = mPageImage != null ? mPageImage.getLeft() : 0f;
+        out[1] = mPageImage != null ? mPageImage.getTop() : 0f;
     }
 
     private final float[] m3dOffset = new float[2];
@@ -2879,19 +2898,52 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             canvas.translate(eye * half, 0);
             canvas.scale(0.5f, 1f);
             mStereoEye = eye;
-            if (strip) {
-                if (mStripView != null) {
-                    mStripView.setStereoEye(eye);
-                }
-            } else {
-                drawStereoPage(canvas);
+            if (strip && mStripView != null) {
+                mStripView.setStereoEye(eye);
             }
+            // The eye image is painted from drawChild() so it lands above the
+            // page container but below the overlays; drawing it here would put
+            // it under readerRoot's opaque background.
             super.dispatchDraw(canvas);
             canvas.restore();
         }
         mStereoEye = 0;
         if (strip && mStripView != null) {
             mStripView.setStereoEye(0);
+        }
+    }
+
+    /** Renders this widget into a bitmap so the texture content can be checked
+     *  without the headset (diagnostic only, once per reader). */
+    private void dumpWidgetOnce() {
+        if (mWidgetDumped || mDestroyed) {
+            return;
+        }
+        final int w = getWidth();
+        final int h = getHeight();
+        if (w < 8 || h < 8) {
+            return;
+        }
+        File dir = getContext().getExternalFilesDir(null);
+        if (dir == null) {
+            return;
+        }
+        mWidgetDumped = true;
+        try {
+            final float k = Math.min(1f, 1200f / w);
+            Bitmap bm = Bitmap.createBitmap(Math.max(2, (int) (w * k)),
+                    Math.max(2, (int) (h * k)), Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bm);
+            canvas.scale(k, k);
+            draw(canvas);
+            File out = new File(dir, "3d_widget.png");
+            try (java.io.FileOutputStream stream = new java.io.FileOutputStream(out)) {
+                bm.compress(Bitmap.CompressFormat.PNG, 92, stream);
+            }
+            bm.recycle();
+            Log.i(TAG, "widget dump " + out.getAbsolutePath());
+        } catch (Throwable t) {
+            Log.w(TAG, "widget dump failed", t);
         }
     }
 
@@ -6904,5 +6956,23 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
 
     private static String videoProgressKey(File page) {
         return "video:" + page.getAbsolutePath();
+    }
+
+    /**
+     * Paints one eye per draw pass. Living inside the page container means the
+     * reader's own black backdrop no longer covers it, and the per-eye clip and
+     * squeeze applied by {@link #dispatchDraw} reach this canvas unchanged.
+     */
+    private final class StereoLayerView extends View {
+        StereoLayerView(Context aContext) {
+            super(aContext);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            if (mStereoDraw && !mDestroyed) {
+                drawStereoPage(canvas);
+            }
+        }
     }
 }
