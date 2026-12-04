@@ -28,23 +28,27 @@ import com.igalia.wolvic.manga.MangaSettings;
  * On a separate quad the buttons stay where they are painted and remain
  * clickable while the page is being viewed in 3D.
  *
- * <p>It is parented to the reader, so moving or zooming the reader carries it
- * along, and it sits a few centimetres in front of the page so it is never
- * z-fought by the surface behind it.
+ * <p>It is a top-level widget standing ~0.8 m in front of the page, NOT a child
+ * of the reader. As a child it inherited the reader's quad for hit testing: the
+ * pointer ray kept landing on the page behind it, so every tap turned a page
+ * instead of pressing a button, and the panel could not be made big enough to
+ * aim at. Standing on its own it is unambiguously the first thing the ray hits.
  */
 public class Manga3DPanelWidget extends UIWidget {
 
     private static final String TAG = "Manga3D";
 
-    /** Distance in front of the reader's plane, in placement units (1/360 m). */
-    private static final float PANEL_Z = -35f;
+    /** How far in front of the page plane the panel floats, in placement units
+     *  (1/360 m). Far enough that the pointer reaches it before the page, close
+     *  enough that it looks comfortably large. */
+    private static final float FORWARD_UNITS = 300f;
 
     /** Panel width as a fraction of the reader's width: the page is a couple of
      *  metres across, so a fixed 0.78 m panel looked like a postage stamp and
      *  its buttons were impossible to aim at. */
-    private static final float WIDTH_RATIO = 0.55f;
-    private static final float MIN_WIDTH = 1.15f;
-    private static final float MAX_WIDTH = 1.45f;
+    private static final float WIDTH_RATIO = 0.58f;
+    private static final float MIN_WIDTH = 1.25f;
+    private static final float MAX_WIDTH = 1.60f;
 
     /**
      * Texture width in pixels.
@@ -194,8 +198,7 @@ public class Manga3DPanelWidget extends UIWidget {
         return mReader;
     }
 
-    /** Re-parents the panel under the reader and places it over the lower half
-     *  of the page, a few centimetres in front of the stereo surface. */
+    /** Places the panel in world space, in front of the reader. */
     private void attachTo(MangaReaderWidget aReader) {
         WidgetPlacement t = aReader.getPlacement();
         WidgetPlacement p = getPlacement();
@@ -215,15 +218,17 @@ public class Manga3DPanelWidget extends UIWidget {
         final float viewPx = p.width * Math.max(0.5f, p.density);
         p.textureScale = Math.max(0.3f, Math.min(1.5f, TEXTURE_TARGET_PX / viewPx));
 
-        p.parentHandle = aReader.getHandle();
+        // Absolute placement: the reader is a top-level widget too, so its
+        // translation is already a world position.
+        p.parentHandle = -1;
         p.parentAnchorX = 0.5f;
         p.parentAnchorY = 0.5f;
-        p.translationX = 0f;
+        p.translationX = t.translationX;
         // Bottom-aligned inside the page with a small margin, so the top of the
         // artwork stays visible while the controls are being used.
-        float overhang = (readerWorldHeight - panelWorldHeight) * 0.5f - 0.12f;
-        p.translationY = -(Math.max(0f, overhang)) * 360f;
-        p.translationZ = PANEL_Z;
+        float overhang = (readerWorldHeight - panelWorldHeight) * 0.5f - 0.10f;
+        p.translationY = t.translationY - Math.max(0f, overhang) * 360f;
+        p.translationZ = t.translationZ + FORWARD_UNITS;
         p.visible = true;
 
         if (!mAdded) {

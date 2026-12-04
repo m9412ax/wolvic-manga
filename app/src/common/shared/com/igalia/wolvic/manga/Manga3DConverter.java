@@ -91,7 +91,14 @@ public final class Manga3DConverter {
         long start = System.currentTimeMillis();
         Bitmap scaled = source;
         if (source.getWidth() != outW || source.getHeight() != outH) {
-            scaled = Bitmap.createScaledBitmap(source, outW, outH, true);
+            // Step-halving + unsharp instead of a single bilinear tap: the eye
+            // is usually a downscale of the page, and plain bilinear drops
+            // every other stroke of a glyph (see MangaImageDecoder). The extra
+            // edge contrast is what keeps 3D text readable.
+            scaled = MangaImageDecoder.scaleFiltered(source, outW, outH);
+            if (scaled == null || scaled.isRecycled()) {
+                scaled = source;
+            }
         }
         final int[] pixels = new int[outW * outH];
         scaled.getPixels(pixels, 0, outW, 0, 0, outW, outH);

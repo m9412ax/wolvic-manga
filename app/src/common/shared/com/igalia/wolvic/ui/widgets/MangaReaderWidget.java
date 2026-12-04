@@ -2439,7 +2439,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             return;
         }
         final int token = m3dToken;
-        final int[] size = eyeSizeFor(page.getWidth(), page.getHeight());
+        final int[] size = eyeSizeFor(page.getWidth(), page.getHeight(), eyeScaleFor());
         final int mode = m3dMode;
         final float strength = m3dStrength;
         final float convergence = m3dConvergence;
@@ -2571,14 +2571,43 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         }
     }
 
-    /** Eye image size: the page's on-screen size, capped so a 4K scan does not
-     *  turn into four 40 MB bitmaps per page. */
-    private int[] eyeSizeFor(int w, int h) {
+    /**
+     * Eye pixels per source pixel.
+     *
+     * <p>The stereo painter squeezes each eye into half the layer's width, so
+     * an eye only ever lands on {@code drawnWidth / 2} layer pixels. Sizing it
+     * from the *decoded* page (the old "long side <= 1024" cap) meant a page
+     * that filled the view was upscaled inside the canvas by up to 1.7x - that
+     * was the soft text in 3D. Matching the drawn size makes the blit 1:1.
+     */
+    private float eyeScaleFor() {
+        float drawnW = 0f;
+        if (!mTiledPage && mPageImage != null) {
+            android.graphics.drawable.Drawable d = mPageImage.getDrawable();
+            if (d != null && d.getIntrinsicWidth() > 0) {
+                m3dSizeRect.set(0f, 0f, d.getIntrinsicWidth(), d.getIntrinsicHeight());
+                mMatrix.mapRect(m3dSizeRect);
+                drawnW = m3dSizeRect.width();
+            }
+        }
+        if (drawnW < 32f) {
+            drawnW = Math.max(1f, getWidth());
+        }
+        return Math.max(0.02f, drawnW * 0.5f);
+    }
+
+    /** Page aspect scaled to {@code basePixelsPerPagePixel}, long side capped
+     *  so a pathological zoom cannot allocate a 60 MB pair per page. */
+    private static int[] eyeSizeFor(int w, int h, float pixelsPerPagePixel) {
         if (w <= 0 || h <= 0) {
             return new int[]{16, 16};
         }
-        final int cap = 1024;
-        float k = Math.min(1f, cap / (float) Math.max(w, h));
+        float k = pixelsPerPagePixel / w;
+        final int cap = 1600;
+        float longSide = Math.max(w, h) * k;
+        if (longSide > cap) {
+            k *= cap / longSide;
+        }
         return new int[]{Math.max(16, Math.round(w * k)),
                 Math.max(16, Math.round(h * k))};
     }
@@ -2611,6 +2640,8 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             final int mode = m3dMode;
             final float strength = m3dStrength;
             final float convergence = m3dConvergence;
+            // Read on the main thread: the worker must not touch the view.
+            final float eyeScale = eyeScaleFor();
             try {
                 m3dExecutor.execute(() -> {
                 try {
@@ -2624,7 +2655,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
                     if (page == null || page.isRecycled()) {
                         return;
                     }
-                    final int[] size = eyeSizeFor(page.getWidth(), page.getHeight());
+                    final int[] size = eyeSizeFor(page.getWidth(), page.getHeight(), eyeScale);
                     Bitmap[] eyes = convert(page, size[0], size[1], mode,
                             strength, convergence, index);
                     if (eyes == null) {
@@ -2780,6 +2811,8 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
 
     private final float[] m3dOffset = new float[2];
     private final RectF m3dDst = new RectF();
+    /** Scratch for mapping the page bitmap through the view matrix. */
+    private final RectF m3dSizeRect = new RectF();
 
     private void drawStereoPage(Canvas canvas, int eyeIndex) {
         if (m3dEyes == null || eyeIndex < 0 || eyeIndex > 1) {

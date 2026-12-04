@@ -2621,7 +2621,7 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
         // not stack up. UI_BROWSER is handled above (browser -> bookshelf).
         Runnable handler = null;
         if (mode == UI_READER) {
-            handler = this::closeMangaReader;
+            handler = this::handleMangaReaderBack;
         } else if (mode == UI_LIBRARY) {
             handler = this::handleMangaLibraryBack;
         }
@@ -2837,6 +2837,17 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
         mMangaReader.reapplyCanvasSize();
         Log.i("MangaMode", "openReader " + folder.getAbsolutePath()
                 + " file=" + startFilePath);
+    }
+
+    /** Back in the reader: the floating 3D panel is a separate widget, so it
+     *  has to be dismissed first - otherwise Back closed the book while the
+     *  panel stayed on screen. */
+    private void handleMangaReaderBack() {
+        if (mManga3DPanel != null && mManga3DPanel.isOpen()) {
+            mManga3DPanel.close();
+            return;
+        }
+        closeMangaReader();
     }
 
     public void closeMangaReader() {
