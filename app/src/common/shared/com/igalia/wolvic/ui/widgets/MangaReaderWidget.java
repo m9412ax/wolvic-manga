@@ -47,6 +47,8 @@ import com.igalia.wolvic.R;
 import com.igalia.wolvic.VRBrowserActivity;
 import com.igalia.wolvic.browser.SettingsStore;
 import com.igalia.wolvic.manga.MangaChapterSession;
+import com.igalia.wolvic.manga.Manga3DConverter;
+import com.igalia.wolvic.manga.Manga3DDepth;
 import com.igalia.wolvic.manga.MangaReadingState;
 import com.igalia.wolvic.manga.MangaSettings;
 import com.igalia.wolvic.manga.MangaImageDecoder;
@@ -2641,6 +2643,15 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             super.dispatchDraw(canvas);
             return;
         }
+        final boolean continuous = isContinuous();
+        final boolean strip = continuous && mStripView != null
+                && mStripView.isStereoOn();
+        // A stale flag from the other mode must never halve the picture: with
+        // no stereo source there is nothing to fill the right half with.
+        if (continuous && !strip) {
+            super.dispatchDraw(canvas);
+            return;
+        }
         final int w = getWidth();
         final int h = getHeight();
         if (w < 4 || h < 4) {
@@ -2648,7 +2659,6 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             return;
         }
         final int half = w / 2;
-        final boolean strip = isContinuous();
         for (int eye = 0; eye < 2; eye++) {
             canvas.save();
             canvas.clipRect(eye * half, 0, eye * half + half, h);
