@@ -190,7 +190,7 @@ public final class Manga3DCutout {
         final float near = Math.max(0.12f, subjectLevel - convergence);
         final float far = bgLevel - convergence;
         final int dxFg = Math.round(near * strength * outW * GAIN_SUBJECT);
-        final int dxBgF = far * strength * outW * GAIN_BACKGROUND;
+        final float dxBgF = far * strength * outW * GAIN_BACKGROUND;
 
         Bitmap left = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
         Bitmap right = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
