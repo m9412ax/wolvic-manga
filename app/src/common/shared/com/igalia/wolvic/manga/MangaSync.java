@@ -776,14 +776,22 @@ public final class MangaSync {
         }
 
         // Write phase. A conflict means another device wrote between our read
-        // and our write: absorb its document, recompute, and write again. The
-        // second round exists because absorbing changes the document everyone
-        // else already received.
+        // and our write: absorb its document, recompute, and write again.
+        //
+        // `revision` counts document rewrites, so a destination that already
+        // holds the current revision is skipped: without it the second round
+        // would see its own write as a change by somebody else and merge for
+        // nothing.
         Set<Integer> pushed = new HashSet<>();
+        Map<Integer, Integer> writtenRevision = new HashMap<>();
+        int revision = 0;
         for (int round = 0; round < 2; round++) {
             JSONObject doc = exportState(context, settings);
             boolean conflicted = false;
             for (int target : live) {
+                if (Integer.valueOf(revision).equals(writtenRevision.get(target))) {
+                    continue;
+                }
                 String name = nameOf(target);
                 boolean written = false;
                 for (int attempt = 0; attempt < 3 && !written; attempt++) {
@@ -791,6 +799,7 @@ public final class MangaSync {
                         pushOne(settings, target, doc, versions.get(target));
                         written = true;
                         pushed.add(target);
+                        writtenRevision.put(target, revision);
                     } catch (StaleVersionException stale) {
                         try {
                             Snapshot snap = pullOne(settings, target);
@@ -803,6 +812,7 @@ public final class MangaSync {
                                 merged.deleted += part.deleted;
                                 pulledAny = true;
                             }
+                            revision++;
                             doc = exportState(context, settings);
                             conflicted = true;
                             Log.i(TAG, name + " " + stale.getMessage() + ", re-merged");

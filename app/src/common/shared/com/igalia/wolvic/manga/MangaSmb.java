@@ -215,6 +215,11 @@ public final class MangaSmb {
             if (name.isEmpty()) {
                 return null;
             }
+            // The sync folder does not exist before the first push: that is
+            // "no file yet", not an error.
+            if (!folder.isEmpty() && !share.folderExists(folder)) {
+                return null;
+            }
             for (FileIdBothDirectoryInformation info : share.list(folder)) {
                 if (name.equalsIgnoreCase(info.getFileName())) {
                     return new long[]{info.getEndOfFile(), writeTimeMs(info)};
