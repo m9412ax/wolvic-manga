@@ -202,13 +202,20 @@ public final class Manga3DCutout {
         // towards the viewer but not flattened (see SUBJECT_LIFT); the fill
         // behind it sits at the background plane so the gap it uncovers does
         // not slide around with the scenery.
+        //
+        // Both fields cross over the matte's own feather instead of over the
+        // binary mask: where the alpha ramps, the two depth fields have to meet
+        // too, or the fill carries the subject's depth for a pixel and the
+        // silhouette rocks between the layers.
         final float[] nearFg = new float[n];
         final float[] nearBg = new float[n];
         for (int i = 0; i < n; i++) {
             final float d = dep[i];
-            nearFg[i] = SUBJECT_LIFT + (1f - SUBJECT_LIFT) * d;
-            nearBg[i] = (alpha[i] & 0xFF) != 0 ? bgLevel
-                    : Math.min(1f, bgLevel + (d - bgLevel) * BACKGROUND_GAIN);
+            final float a = (alpha[i] & 0xFF) / 255f;
+            final float lifted = SUBJECT_LIFT + (1f - SUBJECT_LIFT) * d;
+            nearFg[i] = a > 0f ? lifted * a + d * (1f - a) : d;
+            final float flat = Math.min(1f, bgLevel + (d - bgLevel) * BACKGROUND_GAIN);
+            nearBg[i] = a > 0f ? flat * (1f - a) + bgLevel * a : flat;
         }
 
         Bitmap left = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
