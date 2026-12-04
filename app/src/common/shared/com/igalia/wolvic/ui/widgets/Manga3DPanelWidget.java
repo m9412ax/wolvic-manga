@@ -15,7 +15,6 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import com.igalia.wolvic.R;
-import com.igalia.wolvic.manga.MangaPanelScale;
 import com.igalia.wolvic.manga.MangaSettings;
 
 /**
@@ -46,6 +45,21 @@ public class Manga3DPanelWidget extends UIWidget {
     private static final float WIDTH_RATIO = 0.55f;
     private static final float MIN_WIDTH = 1.15f;
     private static final float MAX_WIDTH = 1.45f;
+
+    /**
+     * Texture width in pixels.
+     *
+     * <p>Wolvic's default {@code textureScale} is displayDpi/100, which on this
+     * device (560 dpi) is 5.6: a 700 dp panel then asks for a 13720 x 17640
+     * swapchain. That allocation fails, the compositor keeps an untextured
+     * layer and the panel shows as a black rectangle ("Widget not found" in the
+     * log afterwards).
+     *
+     * <p>1400 px across a 1.3 m panel is roughly the same texel density the
+     * reader itself uses, and it is over twice the pixels the panel actually
+     * covers in the eye, so it stays sharp without the enormous buffer.
+     */
+    private static final float TEXTURE_TARGET_PX = 1400f;
 
     private MangaSettings mSettings;
     private MangaReaderWidget mReader;
@@ -196,9 +210,10 @@ public class Manga3DPanelWidget extends UIWidget {
         float panelAspect = (float) p.height / (float) Math.max(1, p.width);
         float panelWorldHeight = panelWorldWidth * panelAspect;
         p.worldWidth = panelWorldWidth;
-        // The texture has to follow the physical size, otherwise a bigger panel
-        // is just the same pixels stretched over more degrees of view.
-        p.textureScale = MangaPanelScale.textureScale(getContext(), p);
+        // Derive the texture from the physical size instead of the display DPI:
+        // see TEXTURE_TARGET_PX for what the default does to this panel.
+        final float viewPx = p.width * Math.max(0.5f, p.density);
+        p.textureScale = Math.max(0.3f, Math.min(1.5f, TEXTURE_TARGET_PX / viewPx));
 
         p.parentHandle = aReader.getHandle();
         p.parentAnchorX = 0.5f;
@@ -236,10 +251,13 @@ public class Manga3DPanelWidget extends UIWidget {
         aPlacement.visible = false;
         // Text on a plain quad is filtered from a rebuilt mip chain; a
         // composition layer with a footprint-matched texture stays sharp (see
-        // MangaPanelScale for the reasoning).
+        // MangaPanelScale for the reasoning). The size is capped here as well
+        // because attachTo() has not run yet.
         aPlacement.layer = true;
         aPlacement.mipmap = false;
-        aPlacement.textureScale = MangaPanelScale.textureScale(getContext(), aPlacement);
+        final float viewPx = aPlacement.width * Math.max(0.5f, aPlacement.density);
+        aPlacement.textureScale =
+                Math.max(0.3f, Math.min(1.5f, TEXTURE_TARGET_PX / viewPx));
     }
 
     private int dp(int aValue) {
