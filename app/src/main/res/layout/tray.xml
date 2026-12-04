@@ -499,14 +499,16 @@
                         app:tooltipLayout="@layout/tooltip_tray"
                         android:src="@drawable/ic_manga_direction" />
 
+                    <!-- 2D→3D stereo: opens a small panel with the switch, the
+                         depth-quality pair and the parallax percentage. -->
                     <com.igalia.wolvic.ui.views.UIButton
-                        android:id="@+id/readerBrightnessButton"
+                        android:id="@+id/reader3dButton"
                         style="@style/trayButtonMiddleTheme"
-                        android:tooltipText="亮度"
+                        android:tooltipText="3D 立体"
                         app:tooltipDensity="@dimen/tray_tooltip_density"
                         app:tooltipPosition="bottom"
                         app:tooltipLayout="@layout/tooltip_tray"
-                        android:src="@drawable/ic_icon_brightness" />
+                        android:src="@drawable/ic_manga_3d" />
 
                     <com.igalia.wolvic.ui.views.UIButton
                         android:id="@+id/readerDoubleButton"

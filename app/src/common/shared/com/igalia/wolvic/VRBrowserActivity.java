@@ -2754,9 +2754,12 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
                     mMangaReader.cycleDirection();
                 }
                 break;
-            case "READER_BRIGHTNESS":
+            case "READER_3D":
+                // The control bar owns a single 3D entry point: a panel with
+                // the on/off switch, the quality pair and the parallax
+                // percentage, so none of it needs a trip to Settings.
                 if (mMangaReader != null) {
-                    mMangaReader.cycleBrightness();
+                    mMangaReader.toggle3dPanel();
                 }
                 break;
             case "READER_AUTO":

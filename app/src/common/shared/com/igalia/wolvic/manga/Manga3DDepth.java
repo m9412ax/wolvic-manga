@@ -210,32 +210,124 @@ public final class Manga3DDepth {
              OrtSession.Result result = sSession.run(
                      java.util.Collections.singletonMap(sInputName, tensor))) {
             Object value = result.get(0).getValue();
-            float[] raw;
-            if (value instanceof float[][][]) {
-                raw = ((float[][][]) value)[0][0];
-            } else if (value instanceof float[][][][]) {
-                raw = ((float[][][][]) value)[0][0][0];
-            } else {
-                Log.w(TAG, "unexpected depth output " + value.getClass());
+            // The model hands back a nested array whose rank differs between
+            // exports ([1,1,H,W], [1,H,W] and even [H,W] all occur), so the
+            // shape is read from the value itself instead of being assumed.
+            // Taking `value[0][0]` blindly used to keep a single scanline and
+            // then index it as a full H*W tensor.
+            float[] raw = flatten(value);
+            int[] shape = shapeOf(value);
+            if (shape == null && raw != null && raw.length == w * h) {
+                // Flat buffer: fall back to the tensor we fed in.
+                shape = new int[]{h, w};
+            }
+            if (raw == null || shape == null || raw.length != shape[0] * shape[1]) {
+                Log.w(TAG, "unexpected depth output "
+                        + (value == null ? "null" : value.getClass().getSimpleName())
+                        + " values=" + (raw == null ? -1 : raw.length)
+                        + " shape=" + java.util.Arrays.toString(shape));
                 return null;
             }
             float[] normalised = normalise(raw);
-            Log.d(TAG, "depth " + w + "x" + h + " mode=" + mode + " in "
+            Log.d(TAG, "depth " + shape[1] + "x" + shape[0] + " mode=" + mode + " in "
                     + (System.currentTimeMillis() - start) + " ms");
-            return new Depth(normalised, w, h);
+            return new Depth(normalised, shape[1], shape[0]);
         } catch (Throwable t) {
             Log.w(TAG, "depth inference failed", t);
             return null;
         }
     }
 
-    /** Percentile stretch to 0..1 followed by a light 3x3 box blur. */
+    /** Values of a nested float array, in row-major order. */
+    private static int countValues(Object aValue) {
+        if (aValue instanceof float[]) {
+            return ((float[]) aValue).length;
+        }
+        if (aValue instanceof Object[]) {
+            int total = 0;
+            for (Object child : (Object[]) aValue) {
+                total += countValues(child);
+            }
+            return total;
+        }
+        return aValue instanceof Number ? 1 : 0;
+    }
+
+    private static void fillValues(Object aValue, float[] aOut, int[] aPos) {
+        if (aValue instanceof float[]) {
+            float[] row = (float[]) aValue;
+            System.arraycopy(row, 0, aOut, aPos[0], row.length);
+            aPos[0] += row.length;
+        } else if (aValue instanceof Object[]) {
+            for (Object child : (Object[]) aValue) {
+                fillValues(child, aOut, aPos);
+            }
+        } else if (aValue instanceof Number) {
+            aOut[aPos[0]++] = ((Number) aValue).floatValue();
+        }
+    }
+
+    /** Row-major copy of any nesting depth; {@code null} when unreadable. */
+    private static float[] flatten(Object aValue) {
+        final int count = countValues(aValue);
+        if (count <= 0) {
+            return null;
+        }
+        float[] out = new float[count];
+        fillValues(aValue, out, new int[]{0});
+        return out;
+    }
+
+    /**
+     * {height, width} of the tensor, dropping batch/channel axes of size 1.
+     * Returns {@code null} for a flat buffer, where the shape is unknowable.
+     */
+    private static int[] shapeOf(Object aValue) {
+        java.util.ArrayList<Integer> dims = new java.util.ArrayList<>(4);
+        Object probe = aValue;
+        while (probe instanceof Object[]) {
+            Object[] array = (Object[]) probe;
+            if (array.length == 0) {
+                return null;
+            }
+            dims.add(array.length);
+            probe = array[0];
+        }
+        if (probe instanceof float[]) {
+            dims.add(((float[]) probe).length);
+        } else if (probe instanceof Number) {
+            dims.add(1);
+        } else {
+            return null;
+        }
+        int i = 0;
+        while (i < dims.size() - 2 && dims.get(i) == 1) {
+            i++;
+        }
+        final int rank = dims.size() - i;
+        if (rank < 2) {
+            return null;
+        }
+        return new int[]{dims.get(i + rank - 2), dims.get(i + rank - 1)};
+    }
+
+    /**
+     * Percentile stretch to 0..1. The percentiles come from a sparse sample:
+     * sorting a full 500x500 tensor costs more than the inference on this SoC,
+     * and depth histograms are smooth enough that 4096 taps give the same
+     * numbers to within a fraction of a percent.
+     */
     private static float[] normalise(float[] raw) {
-        int n = raw.length;
-        float[] sorted = raw.clone();
-        java.util.Arrays.sort(sorted);
-        float lo = sorted[Math.max(0, (int) (n * 0.02f))];
-        float hi = sorted[Math.min(n - 1, (int) (n * 0.98f))];
+        final int n = raw.length;
+        final int samples = Math.min(n, 4096);
+        float[] sample = new float[samples];
+        final int step = Math.max(1, n / samples);
+        for (int i = 0, j = 0; i < n && j < samples; i += step, j++) {
+            sample[j] = raw[i];
+        }
+        java.util.Arrays.sort(sample, 0, samples);
+        float lo = sample[(int) (samples * 0.02f)];
+        float hi = sample[Math.min(samples - 1, (int) (samples * 0.98f))];
         float range = Math.max(hi - lo, 1e-5f);
         float[] out = new float[n];
         for (int i = 0; i < n; i++) {

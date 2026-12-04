@@ -289,7 +289,7 @@ public class TrayWidget extends UIWidget implements WidgetManagerDelegate.Update
         bindMangaButton(mBinding.readerGotoButton, "READER_GOTO");
         bindMangaButton(mBinding.readerScaleButton, "READER_SCALE");
         bindMangaButton(mBinding.readerDirectionButton, "READER_DIRECTION");
-        bindMangaButton(mBinding.readerBrightnessButton, "READER_BRIGHTNESS");
+        bindMangaButton(mBinding.reader3dButton, "READER_3D");
         bindMangaButton(mBinding.readerAutoButton, "READER_AUTO");
         bindMangaButton(mBinding.readerDeleteButton, "READER_DELETE");
         bindMangaButton(mBinding.readerDoubleButton, "READER_DOUBLE");

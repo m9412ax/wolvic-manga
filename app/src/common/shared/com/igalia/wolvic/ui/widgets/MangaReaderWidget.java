@@ -224,6 +224,15 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private boolean m3dWarned;
     /** Throttles the continuous-mode stereo refresh to once per ~8 frames. */
     private long mLastStrip3dAt;
+    /** Tray-opened panel: switch, quality pair and parallax percentage. */
+    private LinearLayout m3dPanel;
+    private TextView m3dStatus;
+    private Button m3dToggle;
+    private Button m3dFast;
+    private Button m3dFine;
+    private Button m3dMinus;
+    private Button m3dPlus;
+    private TextView m3dStrengthLabel;
     private volatile boolean mDestroyed;
     private boolean mVideoCompleted;
 
@@ -462,6 +471,27 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         mGotoInput = findViewById(R.id.gotoInput);
         mStripView = findViewById(R.id.stripView);
         mReaderDragBar = findViewById(R.id.readerDragBar);
+        m3dPanel = findViewById(R.id.threeDPanel);
+        m3dStatus = findViewById(R.id.threeDStatus);
+        m3dToggle = findViewById(R.id.threeDToggle);
+        m3dFast = findViewById(R.id.threeDFast);
+        m3dFine = findViewById(R.id.threeDFine);
+        m3dMinus = findViewById(R.id.threeDMinus);
+        m3dPlus = findViewById(R.id.threeDPlus);
+        m3dStrengthLabel = findViewById(R.id.threeDStrength);
+        if (m3dPanel != null) {
+            // Swallow taps so pressing the panel never turns the page behind it.
+            m3dPanel.setOnClickListener(v -> { });
+            m3dToggle.setOnClickListener(v -> toggle3dEnabled());
+            m3dFast.setOnClickListener(v -> set3dMode(0));
+            m3dFine.setOnClickListener(v -> set3dMode(1));
+            m3dMinus.setOnClickListener(v -> step3dStrength(-5));
+            m3dPlus.setOnClickListener(v -> step3dStrength(5));
+            Button close = findViewById(R.id.threeDClose);
+            if (close != null) {
+                close.setOnClickListener(v -> hide3dPanel());
+            }
+        }
 
         mPageImage.setScaleType(ImageView.ScaleType.MATRIX);
         mPageImage.addOnLayoutChangeListener(
@@ -2248,6 +2278,127 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     // 2D→3D stereo
     // ------------------------------------------------------------------
 
+    // ------------------------------------------------------ 3D panel (tray)
+
+    /** Tray cube button: opens the panel the reader controls 3D from. */
+    public void toggle3dPanel() {
+        if (m3dPanel == null) {
+            return;
+        }
+        if (m3dPanel.getVisibility() == View.VISIBLE) {
+            m3dPanel.setVisibility(View.GONE);
+            return;
+        }
+        // Pick up anything changed in Settings while the panel was closed.
+        reload3dSettings();
+        refresh3dPanel();
+        m3dPanel.setVisibility(View.VISIBLE);
+    }
+
+    public void hide3dPanel() {
+        if (m3dPanel != null) {
+            m3dPanel.setVisibility(View.GONE);
+        }
+    }
+
+    private void refresh3dPanel() {
+        if (m3dPanel == null || mSettings == null) {
+            return;
+        }
+        final int pct = mSettings.integer(MangaSettings.READER_3D_STRENGTH);
+        if (m3dToggle != null) {
+            m3dToggle.setText(m3dEnabled ? "关闭 3D" : "开启 3D");
+        }
+        if (m3dStrengthLabel != null) {
+            m3dStrengthLabel.setText(pct + "%");
+        }
+        if (m3dFast != null) {
+            // The active quality greys out so the pair reads as a choice.
+            m3dFast.setEnabled(!m3dEnabled || m3dMode != 0);
+            m3dFine.setEnabled(!m3dEnabled || m3dMode != 1);
+        }
+        if (m3dStatus != null) {
+            m3dStatus.setText(m3dEnabled
+                    ? "已开启 · " + (m3dMode == 1 ? "精细" : "流畅") + " · " + pct + "%"
+                    : "已关闭");
+        }
+    }
+
+    private void toggle3dEnabled() {
+        mSettings.put(MangaSettings.READER_3D_ENABLED,
+                !mSettings.bool(MangaSettings.READER_3D_ENABLED));
+        apply3dPanelChange();
+    }
+
+    private void set3dMode(int mode) {
+        mSettings.put(MangaSettings.READER_3D_MODE, mode == 1 ? 1 : 0);
+        apply3dPanelChange();
+    }
+
+    private void step3dStrength(int delta) {
+        final int next = Math.max(10, Math.min(100,
+                mSettings.integer(MangaSettings.READER_3D_STRENGTH) + delta));
+        mSettings.put(MangaSettings.READER_3D_STRENGTH, next);
+        apply3dPanelChange();
+    }
+
+    /** Re-reads the three preferences and repaints with the new parameters. */
+    private void apply3dPanelChange() {
+        final boolean was = m3dEnabled;
+        final int oldMode = m3dMode;
+        final float oldStrength = m3dStrength;
+        reload3dSettings();
+        refresh3dPanel();
+        if (!m3dEnabled) {
+            dropStereoCache();
+            clearStereoVisual();
+            if (isContinuous()) {
+                refreshStrip3d();
+            }
+            return;
+        }
+        if (m3dExecutor != null) {
+            try {
+                m3dExecutor.execute(() -> Manga3DDepth.prepare(getContext()));
+            } catch (Throwable ignored) {
+                // Pool already shut down: the next page turn retries.
+            }
+        }
+        if (was && oldMode == m3dMode
+                && Math.abs(oldStrength - m3dStrength) < 1e-4f) {
+            // Re-selecting the current quality is a no-op, not a re-convert.
+            return;
+        }
+        // Every cached pair was built with the old mode or strength.
+        dropStereoCache();
+        if (isContinuous()) {
+            mLastStrip3dAt = 0L;
+            refreshStrip3d();
+        } else if (mCurrent != null && !mCurrent.isRecycled()) {
+            schedule3dForCurrent(mCurrent);
+        }
+    }
+
+    /** Drops the converted pairs, detaching them from the painters first: the
+     *  cache recycles on eviction, and a canvas may still hold a reference. */
+    private void dropStereoCache() {
+        m3dEyes = null;
+        mStereoDraw = false;
+        mStereoEye = 0;
+        setStereoLayer(false);
+        if (mStripView != null) {
+            mStripView.setStereoOn(false);
+            mStripView.setStereoEyes(new Bitmap[5][]);
+        }
+        if (m3dCache != null) {
+            m3dCache.evictAll();
+        }
+        synchronized (m3dPending) {
+            m3dPending.clear();
+        }
+        m3dToken++;
+    }
+
     /** Re-reads the 3D preferences; safe to call from any page turn. */
     private void reload3dSettings() {
         if (mSettings == null) {
@@ -3665,19 +3816,24 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         // READER_RENDER_SCALE may have changed: re-evaluate the resample.
         applyImageTransform();
         // 3D preferences may have changed while the settings panel was open.
-        boolean was3d = m3dEnabled;
+        final boolean was3d = m3dEnabled;
+        final int old3dMode = m3dMode;
+        final float old3dStrength = m3dStrength;
         reload3dSettings();
-        if (was3d != m3dEnabled || m3dEnabled) {
+        final boolean same3d = was3d == m3dEnabled && old3dMode == m3dMode
+                && Math.abs(old3dStrength - m3dStrength) < 1e-4f;
+        if (!same3d) {
             if (m3dEnabled && m3dExecutor != null) {
                 m3dExecutor.execute(() -> Manga3DDepth.prepare(getContext()));
             }
-            // displayWidth is zeroed at the start of every page turn, so this
-            // only fires for a genuine settings change, never mid-turn.
-            if (mCurrent != null && !mCurrent.isRecycled()
-                    && mDisplayWidth > 0 && mDisplayHeight > 0) {
-                m3dToken++;
+            // Cached pairs were built with the previous mode/strength.
+            dropStereoCache();
+            if (m3dEnabled && mCurrent != null && !mCurrent.isRecycled()) {
                 schedule3dForCurrent(mCurrent);
+            } else if (!m3dEnabled && isContinuous()) {
+                refreshStrip3d();
             }
+            refresh3dPanel();
         }
     }
 
