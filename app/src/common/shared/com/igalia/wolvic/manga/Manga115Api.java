@@ -265,6 +265,17 @@ public final class Manga115Api {
         return null;
     }
 
+    /** Listing entry of one file, or null when it does not exist. Its size and
+     *  update time form the version token for optimistic sync writes. */
+    public static DirEntry statFile(String cookie, String cid, String name) throws Exception {
+        for (DirEntry entry : listDir(cookie, cid)) {
+            if (!entry.isDir && name.equals(entry.name)) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
     /** Reads a small remote file via the direct-link API (works for .json too). */
     public static byte[] fileBytes(String cookie, String fileId) throws Exception {
         String url = resolveDirectUrl(cookie, fileId);

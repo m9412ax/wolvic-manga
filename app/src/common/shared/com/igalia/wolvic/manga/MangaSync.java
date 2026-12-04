@@ -64,6 +64,8 @@ public final class MangaSync {
         public int chapters;
         public int history;
         public int books;
+        /** Progress records removed because another device deleted them. */
+        public int deleted;
         public long ts;
 
         static Result ok(String message) {
@@ -267,6 +269,74 @@ public final class MangaSync {
 
     // ------------------------------------------------------------ export
 
+    /**
+     * id → local chapter key for everything this device already knows: the
+     * marks it holds plus the tombstones it recorded.
+     *
+     * <p>Tombstones must be part of the index because a deleted chapter has no
+     * mark left, yet a delete coming back from another device has to resolve
+     * to the SAME local key it was recorded under — otherwise it buries
+     * nothing and the mark survives on every other device.
+     */
+    public static Map<String, String> localKeyIndex(Context context, MangaSettings settings,
+                                                    MangaReadingState state) {
+        Map<String, String> index = new HashMap<>();
+        for (MangaReadingState.Chapter c : state.allChapters()) {
+            index.put(chapterSyncId(context, settings, c.key), c.key);
+        }
+        for (String key : state.tombstones().keySet()) {
+            String id = chapterSyncId(context, settings, key);
+            if (!index.containsKey(id)) {
+                index.put(id, key);
+            }
+        }
+        return index;
+    }
+
+    /** Tombstones as {@code [{"id":…,"ts":…}]}: the manifest's "deleted" list. */
+    public static JSONArray tombstonesJson(Context context, MangaSettings settings,
+                                           MangaReadingState state) {
+        JSONArray out = new JSONArray();
+        for (Map.Entry<String, Long> e : state.tombstones().entrySet()) {
+            JSONObject item = new JSONObject();
+            try {
+                item.put("id", chapterSyncId(context, settings, e.getKey()));
+                item.put("ts", e.getValue());
+            } catch (JSONException ignored) {
+                continue;
+            }
+            out.put(item);
+        }
+        return out;
+    }
+
+    /** Merges a "deleted" list from any source into the local ledger. */
+    public static int importTombstoneJson(Context context, MangaSettings settings,
+                                          MangaReadingState state, JSONArray deleted) {
+        if (deleted == null || deleted.length() == 0) {
+            return 0;
+        }
+        Map<String, String> index = localKeyIndex(context, settings, state);
+        Map<String, Long> stones = new HashMap<>();
+        for (int i = 0; i < deleted.length(); i++) {
+            JSONObject item = deleted.optJSONObject(i);
+            if (item == null) {
+                continue;
+            }
+            String id = item.optString("id", "");
+            long ts = item.optLong("ts", 0);
+            if (id.isEmpty() || ts <= 0) {
+                continue;
+            }
+            String key = index.containsKey(id) ? index.get(id) : id;
+            Long prev = stones.get(key);
+            if (prev == null || ts > prev) {
+                stones.put(key, ts);
+            }
+        }
+        return state.importTombstones(stones);
+    }
+
     /** Builds the manifest from the local reading state + shelf. */
     public static JSONObject exportState(Context context, MangaSettings settings) {
         JSONObject root = new JSONObject();
@@ -289,6 +359,11 @@ public final class MangaSync {
                 chapters.put(item);
             }
             root.put("chapters", chapters);
+
+            // Deletions travel as their own list. "The key is absent" cannot
+            // express a delete: the other device still holds the mark and
+            // would hand it straight back on the next sync.
+            root.put("deleted", tombstonesJson(context, settings, state));
 
             // Only the single most recent 历史 row crosses devices. A PC with
             // thousands of books must not accumulate a second full history.
@@ -340,11 +415,16 @@ public final class MangaSync {
         MangaReadingState state = MangaReadingState.get(context);
         Result result = Result.ok("已同步");
 
-        // id -> local chapter key, built from marks we already own.
-        Map<String, String> localChapters = new HashMap<>();
-        for (MangaReadingState.Chapter c : state.allChapters()) {
-            localChapters.put(chapterSyncId(context, settings, c.key), c.key);
-        }
+        // id -> local chapter key, built from marks we already own AND from
+        // the tombstones, so a delete that comes back to the device that made
+        // it resolves to the same key it was recorded under.
+        Map<String, String> localChapters = localKeyIndex(context, settings, state);
+
+        // Deletions first: a chapter removed elsewhere must be buried BEFORE
+        // its own (older) mark is merged back in below.
+        result.deleted = importTombstoneJson(context, settings, state,
+                remote.optJSONArray("deleted"));
+
         List<String> changedKeys = new ArrayList<>();
         JSONArray chapters = remote.optJSONArray("chapters");
         for (int i = 0; chapters != null && i < chapters.length(); i++) {
@@ -524,42 +604,110 @@ public final class MangaSync {
         return mask;
     }
 
-    /** Reads ONE remote manifest. Returns null when it does not exist yet. */
-    public static JSONObject pullOne(MangaSettings settings, int target) throws Exception {
-        String raw;
+    /** Version token meaning "no manifest on that destination yet". */
+    public static final String ABSENT = "absent";
+
+    /** Raised when a destination changed between our read and our write. */
+    public static final class StaleVersionException extends Exception {
+        StaleVersionException(String message) {
+            super(message);
+        }
+    }
+
+    /** One destination's manifest plus the token describing it. */
+    public static final class Snapshot {
+        /** null when the file does not exist yet. */
+        public JSONObject doc;
+        public String version = ABSENT;
+    }
+
+    private static String nameOf(int target) {
+        return (target & BIT_115) != 0 ? "115" : "SMB";
+    }
+
+    /**
+     * Version token of one destination, {@link #ABSENT} when there is no file.
+     *
+     * <p>SMB gives size + last-write-time from the directory entry, 115 gives
+     * size + update time from the listing. Neither is a content hash: a
+     * rewrite that keeps both values identical goes unnoticed. That is fine
+     * for a manifest that only this app writes - downloading the file twice on
+     * every sync to hash it would cost more than the race it closes.
+     */
+    public static String versionOf(MangaSettings settings, int target) throws Exception {
         if ((target & BIT_115) != 0) {
             String cookie = settings.text(MangaSettings.P115_COOKIE);
             if (cookie.isEmpty()) {
                 throw new IllegalStateException("请先登录 115");
             }
-            String parent = settings.text(MangaSettings.SYNC_115_CID);
-            String folderCid = Manga115Api.ensureFolder(cookie, parent,
+            String folderCid = Manga115Api.ensureFolder(cookie,
+                    settings.text(MangaSettings.SYNC_115_CID),
+                    settings.text(MangaSettings.SYNC_FOLDER));
+            Manga115Api.DirEntry entry = Manga115Api.statFile(cookie, folderCid, FILE_NAME);
+            return entry == null ? ABSENT : entry.size + ":" + entry.modifiedMs;
+        }
+        long[] stat = MangaSmb.stat(smbAuth(settings), relativePath(settings));
+        return stat == null ? ABSENT : stat[0] + ":" + stat[1];
+    }
+
+    /**
+     * Reads ONE remote manifest together with the token that must be quoted
+     * back when writing, so the write can refuse to replace a file that was
+     * updated in the meantime.
+     */
+    public static Snapshot pullOne(MangaSettings settings, int target) throws Exception {
+        Snapshot snap = new Snapshot();
+        snap.version = versionOf(settings, target);
+        if (ABSENT.equals(snap.version)) {
+            return snap;
+        }
+        String raw;
+        if ((target & BIT_115) != 0) {
+            String cookie = settings.text(MangaSettings.P115_COOKIE);
+            String folderCid = Manga115Api.ensureFolder(cookie,
+                    settings.text(MangaSettings.SYNC_115_CID),
                     settings.text(MangaSettings.SYNC_FOLDER));
             String fileId = Manga115Api.findFile(cookie, folderCid, FILE_NAME);
             if (fileId == null) {
-                return null;
+                return snap;
             }
             raw = new String(Manga115Api.fileBytes(cookie, fileId), StandardCharsets.UTF_8);
         } else {
             raw = MangaSmb.readText(smbAuth(settings), relativePath(settings));
         }
         if (raw == null || raw.trim().isEmpty()) {
-            return null;
+            return snap;
         }
-        return new JSONObject(raw);
+        snap.doc = new JSONObject(raw);
+        return snap;
     }
 
-    /** Writes ONE already-merged document to one destination. */
-    public static void pushOne(MangaSettings settings, int target, JSONObject doc)
-            throws Exception {
+    /**
+     * Writes ONE already-merged document to one destination.
+     *
+     * @param expectedVersion token returned by {@link #pullOne}. When the file
+     *        changed since that read the write is refused with
+     *        {@link StaleVersionException} instead of overwriting a newer
+     *        document with one computed from an older snapshot. Pass null to
+     *        write unconditionally (rebuilding a corrupt file).
+     */
+    public static void pushOne(MangaSettings settings, int target, JSONObject doc,
+                               String expectedVersion) throws Exception {
+        if (expectedVersion != null) {
+            String now = versionOf(settings, target);
+            if (!now.equals(expectedVersion)) {
+                throw new StaleVersionException(
+                        nameOf(target) + " 已被其他设备更新（" + expectedVersion + " → " + now + "）");
+            }
+        }
         String body = doc.toString(2);
         if ((target & BIT_115) != 0) {
             String cookie = settings.text(MangaSettings.P115_COOKIE);
             if (cookie.isEmpty()) {
                 throw new IllegalStateException("请先登录 115");
             }
-            String parent = settings.text(MangaSettings.SYNC_115_CID);
-            String folderCid = Manga115Api.ensureFolder(cookie, parent,
+            String folderCid = Manga115Api.ensureFolder(cookie,
+                    settings.text(MangaSettings.SYNC_115_CID),
                     settings.text(MangaSettings.SYNC_FOLDER));
             Manga115Api.uploadText(cookie, folderCid, FILE_NAME, body);
         } else {
@@ -568,68 +716,121 @@ public final class MangaSync {
     }
 
     /**
-     * Pull every enabled remote → merge → push the SAME merged document to all
-     * of them. Safe to call from a background thread only.
+     * Pull every enabled remote -> merge -> push the SAME merged document to
+     * all of them, then repeat the write if a destination turned out to have
+     * been updated by another device in between.
      *
      * <p>Nothing is ever overwritten with one side's snapshot: each chapter is
      * merged field by field (see {@link MangaReadingState.Chapter#merge}), so
      * a backend that is momentarily unreachable cannot erase the others, and
      * the second run always converges on the same document.
+     *
+     * <p>Safe to call from a background thread only.
      */
     public static Result sync(Context context, MangaSettings settings) {
-        int mask = targets(settings);
+        final int mask = targets(settings);
         if (mask == 0) {
             return Result.fail("未选择同步位置：SMB 共享 / 115 网盘 至少启用一个");
         }
-        List<String> errors = new ArrayList<>();
-        Result merged = Result.ok("已同步");
+        final List<String> errors = new ArrayList<>();
+        final Result merged = Result.ok("已同步");
         boolean pulledAny = false;
+
+        // target -> token of what we read (null = write unconditionally).
+        Map<Integer, String> versions = new HashMap<>();
+        List<Integer> live = new ArrayList<>();
+
         // Fixed order (SMB, then 115) keeps counters and logs reproducible;
         // the merge itself does not depend on the order.
         for (int target : new int[]{BIT_SMB, BIT_115}) {
             if ((mask & target) == 0) {
                 continue;
             }
-            String name = target == BIT_115 ? "115" : "SMB";
+            String name = nameOf(target);
             try {
-                JSONObject remote = pullOne(settings, target);
-                if (remote == null) {
-                    continue;
+                Snapshot snap = pullOne(settings, target);
+                versions.put(target, snap.version);
+                live.add(target);
+                if (snap.doc != null) {
+                    Result part = importState(context, settings, snap.doc);
+                    merged.chapters += part.chapters;
+                    merged.history += part.history;
+                    merged.books += part.books;
+                    merged.deleted += part.deleted;
+                    pulledAny = true;
                 }
-                Result part = importState(context, settings, remote);
-                merged.chapters += part.chapters;
-                merged.history += part.history;
-                merged.books += part.books;
-                pulledAny = true;
+            } catch (JSONException broken) {
+                // Half-written or hand-edited: nothing to merge, but the file
+                // must be rebuilt instead of blocking every future sync.
+                Log.w(TAG, name + " manifest unreadable, will rebuild: " + broken);
+                versions.put(target, null);
+                live.add(target);
+                errors.add(name + " 文件损坏，已重建");
             } catch (Exception e) {
                 errors.add(name + " 读取：" + e.getMessage());
                 Log.w(TAG, name + " pull failed: " + e);
             }
         }
+        if (live.isEmpty()) {
+            return Result.fail("同步失败：" + android.text.TextUtils.join("；", errors));
+        }
 
-        JSONObject doc = exportState(context, settings);
-        int pushed = 0;
-        for (int target : new int[]{BIT_SMB, BIT_115}) {
-            if ((mask & target) == 0) {
-                continue;
+        // Write phase. A conflict means another device wrote between our read
+        // and our write: absorb its document, recompute, and write again. The
+        // second round exists because absorbing changes the document everyone
+        // else already received.
+        Set<Integer> pushed = new HashSet<>();
+        for (int round = 0; round < 2; round++) {
+            JSONObject doc = exportState(context, settings);
+            boolean conflicted = false;
+            for (int target : live) {
+                String name = nameOf(target);
+                boolean written = false;
+                for (int attempt = 0; attempt < 3 && !written; attempt++) {
+                    try {
+                        pushOne(settings, target, doc, versions.get(target));
+                        written = true;
+                        pushed.add(target);
+                    } catch (StaleVersionException stale) {
+                        try {
+                            Snapshot snap = pullOne(settings, target);
+                            versions.put(target, snap.version);
+                            if (snap.doc != null) {
+                                Result part = importState(context, settings, snap.doc);
+                                merged.chapters += part.chapters;
+                                merged.history += part.history;
+                                merged.books += part.books;
+                                merged.deleted += part.deleted;
+                                pulledAny = true;
+                            }
+                            doc = exportState(context, settings);
+                            conflicted = true;
+                            Log.i(TAG, name + " " + stale.getMessage() + ", re-merged");
+                        } catch (Exception e) {
+                            errors.add(name + " 重新读取：" + e.getMessage());
+                            break;
+                        }
+                    } catch (Exception e) {
+                        errors.add(name + " 写入：" + e.getMessage());
+                        Log.w(TAG, name + " push failed: " + e);
+                        break;
+                    }
+                }
             }
-            String name = target == BIT_115 ? "115" : "SMB";
-            try {
-                pushOne(settings, target, doc);
-                pushed++;
-            } catch (Exception e) {
-                errors.add(name + " 写入：" + e.getMessage());
-                Log.w(TAG, name + " push failed: " + e);
+            if (!conflicted) {
+                break;
             }
         }
-        if (pushed == 0) {
+        if (pushed.isEmpty()) {
             return Result.fail("同步失败：" + android.text.TextUtils.join("；", errors));
         }
         settings.put(MangaSettings.SYNC_LAST_TS, System.currentTimeMillis());
         merged.ok = true;
-        merged.message = (pushed > 1 ? "双端同步完成" : "同步完成")
+        merged.message = (pushed.size() > 1 ? "双端同步完成" : "同步完成")
                 + " · " + (pulledAny ? "章节 +" + merged.chapters + " · 历史 +"
-                + merged.history + " · 书架 +" + merged.books : "远端还没有同步文件，已创建")
+                + merged.history + " · 书架 +" + merged.books
+                + (merged.deleted > 0 ? " · 删除 -" + merged.deleted : "")
+                : "远端还没有同步文件，已创建")
                 + (errors.isEmpty() ? "" : " · 部分失败：" + android.text.TextUtils.join("；", errors));
         Log.i(TAG, merged.message);
         return merged;

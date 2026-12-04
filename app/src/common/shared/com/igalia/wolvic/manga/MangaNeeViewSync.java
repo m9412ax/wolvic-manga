@@ -42,6 +42,16 @@ public final class MangaNeeViewSync {
     private static final String PROFILE_SHARE = "d";
     private static final String HISTORY_FILE = "History.json";
     private static final String BOOKMARK_FILE = "Bookmark.json";
+    /**
+     * Delete ledger, a SEPARATE file next to History.json.
+     *
+     * <p>NeeView's own files are untouchable: their schema drives what the PC
+     * app reads, so a "deleted" field cannot be added to a history row. This
+     * side-car solves it without changing a single byte of NeeView's format —
+     * the PC never opens this file, our app reads it and filters history rows
+     * whose timestamp is older than the delete.
+     */
+    private static final String DELETED_FILE = "mangahub-deleted.json";
     /** NeeView restores its startup book/page from here, NOT from History.json.
      *  Writing only the history row is why "进度有了但打开位置没变". */
     private static final String USER_SETTING_FILE = "UserSetting.json";
@@ -458,8 +468,14 @@ public final class MangaNeeViewSync {
      *  newest position back into that same row. Bookmarks are merged too. */
     public static MangaSync.Result sync(Context context, MangaSettings settings) {
         try {
-            String raw = MangaSmb.readText(syncAuth(settings),
-                    profilePath(settings, HISTORY_FILE));
+            final MangaSmb.Auth pcAuth = syncAuth(settings);
+            final String historyPath = profilePath(settings, HISTORY_FILE);
+            // Snapshot the file's identity before reading it: the write below
+            // is refused (and redone on the fresh content) when the PC app has
+            // rewritten History.json in the meantime, so rows it appended are
+            // never dropped by our "replace row 0" rewrite.
+            final long[] stampAtRead = MangaSmb.stat(pcAuth, historyPath);
+            String raw = MangaSmb.readText(pcAuth, historyPath);
             if (raw == null || raw.trim().isEmpty()) {
                 return MangaSync.Result.fail("SMB d 共享上没有找到 History.json");
             }
@@ -479,14 +495,20 @@ public final class MangaNeeViewSync {
             final boolean sync115 = settings.bool(MangaSettings.SYNC_115_ENABLED);
             if (sync115) {
                 try {
-                    JSONObject remote = MangaSync.pullOne(settings, MangaSync.BIT_115);
-                    if (remote != null) {
-                        MangaSync.importState(context, settings, remote);
+                    MangaSync.Snapshot snap = MangaSync.pullOne(settings, MangaSync.BIT_115);
+                    if (snap.doc != null) {
+                        MangaSync.importState(context, settings, snap.doc);
                     }
                 } catch (Exception e) {
                     Log.w(TAG, "115 pull failed: " + e.getMessage());
                 }
             }
+
+            // --- deletes made on any device --------------------------------
+            // Must run BEFORE the history rows are imported, otherwise a mark
+            // that was deleted is recreated by its own old history row first
+            // and the ledger would only apply starting from the next sync.
+            pullDeleted(context, settings, state);
 
             // --- PC -> VR: whole history paints the blue/green frames ------
             // The 历史 page only shows one row, but NeeView's other thousands
@@ -573,28 +595,140 @@ public final class MangaNeeViewSync {
                     mark == null ? System.currentTimeMillis() : mark.ts));
             row.put("Page", outPage);
             row.put("Props", "IsWide");
-            items.put(0, row);
-            MangaSmb.writeText(syncAuth(settings), profilePath(settings, HISTORY_FILE),
-                    history.toString(2));
-            // History only feeds the recent list. NeeView reopens at
-            // UserSetting.StartUp.LastBookV2, so that is what has to move.
-            writeStartupPosition(settings, outId, outPage);
+
+            if (mark == null && state.hasTombstone(key)) {
+                // Deleted on this device: do not move NeeView's pointer onto a
+                // chapter whose progress we deliberately dropped.
+                Log.i(TAG, "skip PC write-back for deleted " + key);
+            } else {
+                writeHistoryRow(pcAuth, historyPath, stampAtRead, history, row);
+                // History only feeds the recent list. NeeView reopens at
+                // UserSetting.StartUp.LastBookV2, so that is what has to move.
+                writeStartupPosition(settings, outId, outPage);
+            }
 
             int books = syncBookmarks(context, settings);
             if (sync115) {
                 try {
                     MangaSync.pushOne(settings, MangaSync.BIT_115,
-                            MangaSync.exportState(context, settings));
+                            MangaSync.exportState(context, settings), null);
                 } catch (Exception e) {
                     Log.w(TAG, "115 push failed: " + e.getMessage());
                 }
             }
+            // Publish the delete ledger so the other devices stop resurrecting
+            // what was removed here.
+            pushDeleted(context, settings);
             settings.put(MangaSettings.SYNC_LAST_TS, System.currentTimeMillis());
             Log.i(TAG, "synced row: " + outId + " page=" + outPage + " bookmarks=" + books);
             return MangaSync.Result.ok("已同步 NeeView：最近阅读 + " + books + " 个书签");
         } catch (Exception e) {
             Log.w(TAG, "sync failed: " + e);
             return MangaSync.Result.fail("同步失败：" + e.getMessage());
+        }
+    }
+
+    /**
+     * Replaces row 0 of History.json — but only on content we know we read.
+     *
+     * <p>If the file changed since then (the PC app appended a row, or the user
+     * closed it and it rewrote the whole history) the CURRENT content is
+     * reloaded and row 0 is applied to that copy instead of pushing our stale
+     * snapshot back. Without this a sync running while NeeView is open could
+     * silently drop everything the PC recorded in between.
+     */
+    private static void writeHistoryRow(MangaSmb.Auth auth, String path, long[] expected,
+                                        JSONObject history, JSONObject row) {
+        JSONObject doc = history;
+        long[] stamp = expected;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            JSONArray items = doc.optJSONArray("Items");
+            if (items == null || items.length() == 0) {
+                Log.w(TAG, "History.json has no Items array, write skipped");
+                return;
+            }
+            items.put(0, row);
+            long[] now = null;
+            try {
+                now = MangaSmb.stat(auth, path);
+            } catch (Exception e) {
+                Log.w(TAG, "stat before write failed: " + e.getMessage());
+            }
+            if (sameVersion(stamp, now)) {
+                try {
+                    MangaSmb.writeText(auth, path, doc.toString(2));
+                    return;
+                } catch (Exception e) {
+                    Log.w(TAG, "History.json write failed: " + e.getMessage());
+                    return;
+                }
+            }
+            // Someone else wrote it: apply our row to the fresh copy.
+            try {
+                String fresh = MangaSmb.readText(auth, path);
+                if (fresh == null || fresh.trim().isEmpty()) {
+                    return;
+                }
+                doc = new JSONObject(fresh);
+                stamp = now;
+            } catch (Exception e) {
+                Log.w(TAG, "History.json reload failed: " + e.getMessage());
+                return;
+            }
+        }
+        Log.w(TAG, "History.json kept changing; row 0 left untouched");
+    }
+
+    private static boolean sameVersion(long[] a, long[] b) {
+        if (a == null || b == null) {
+            return a == b;
+        }
+        return a[0] == b[0] && a[1] == b[1];
+    }
+
+    /**
+     * Reads the delete ledger that lives next to History.json and applies it
+     * to the local state. Keys are stored as PC-style ids so they match the
+     * history rows they have to bury.
+     */
+    private static void pullDeleted(Context context, MangaSettings settings,
+                                    MangaReadingState state) {
+        try {
+            String raw = MangaSmb.readText(syncAuth(settings),
+                    profilePath(settings, DELETED_FILE));
+            if (raw == null || raw.trim().isEmpty()) {
+                return;
+            }
+            JSONObject doc = new JSONObject(raw);
+            int applied = MangaSync.importTombstoneJson(context, settings, state,
+                    doc.optJSONArray("deleted"));
+            if (applied > 0) {
+                Log.i(TAG, "delete ledger applied, " + applied + " changes");
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "delete ledger read failed: " + e.getMessage());
+        }
+    }
+
+    /** Publishes the local delete ledger next to History.json. */
+    private static void pushDeleted(Context context, MangaSettings settings) {
+        try {
+            MangaReadingState state = MangaReadingState.get(context);
+            JSONArray deleted = MangaSync.tombstonesJson(context, settings, state);
+            if (deleted.length() == 0) {
+                return;
+            }
+            JSONObject doc = new JSONObject();
+            doc.put("format", "mangahub-deleted/1");
+            doc.put("note", "MangaHubVR 删除记录；NeeView 不读取此文件，可安全忽略");
+            doc.put("updatedAt", System.currentTimeMillis());
+            doc.put("deleted", deleted);
+            // Merge-only ledger: every write contains every delete ever made,
+            // so an unconditional overwrite is safe even from two devices.
+            MangaSmb.writeText(syncAuth(settings), profilePath(settings, DELETED_FILE),
+                    doc.toString(2));
+        } catch (Exception e) {
+            Log.w(TAG, "delete ledger write failed: " + e.getMessage());
         }
     }
 

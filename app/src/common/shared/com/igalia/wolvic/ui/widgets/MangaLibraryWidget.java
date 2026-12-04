@@ -2099,6 +2099,9 @@ public class MangaLibraryWidget extends UIWidget {
                 Toast.makeText(getContext(), msg, Toast.LENGTH_LONG).show();
                 setShelfSelectionMode(false);
                 scanLibrary();
+                // The tombstones written above must leave this device before
+                // the other side syncs again, or it hands the marks back.
+                maybeAutoPush();
             });
         });
     }
@@ -3023,6 +3026,9 @@ public class MangaLibraryWidget extends UIWidget {
             mMain.post(() -> {
                 Toast.makeText(getContext(), ok ? "已删除本章" : "删除失败",
                         Toast.LENGTH_SHORT).show();
+                // Deleting a chapter leaves a tombstone; push it now so the
+                // other device cannot hand the mark back.
+                maybeAutoPush();
                 if (mCurrentPage == MangaPage.BOOK) {
                     refreshPage(MangaPage.BOOK);
                 }
@@ -3051,6 +3057,9 @@ public class MangaLibraryWidget extends UIWidget {
                 Toast.makeText(getContext(), done ? "已删除本章 · " + rel
                                 : "删除失败：" + (err == null ? "未知错误" : err),
                         Toast.LENGTH_LONG).show();
+                // Deleting a chapter leaves a tombstone; push it now so the
+                // other device cannot hand the mark back.
+                maybeAutoPush();
                 if (mCurrentPage == MangaPage.BOOK) {
                     refreshPage(MangaPage.BOOK);
                 }
@@ -3081,6 +3090,9 @@ public class MangaLibraryWidget extends UIWidget {
                 Toast.makeText(getContext(), done ? "已删除本章"
                                 : "删除失败：" + (err == null ? "未知错误" : err),
                         Toast.LENGTH_LONG).show();
+                // Deleting a chapter leaves a tombstone; push it now so the
+                // other device cannot hand the mark back.
+                maybeAutoPush();
                 if (mCurrentPage == MangaPage.BOOK) {
                     refreshPage(MangaPage.BOOK);
                 }

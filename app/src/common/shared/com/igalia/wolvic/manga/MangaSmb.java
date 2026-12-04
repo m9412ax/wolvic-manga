@@ -199,6 +199,31 @@ public final class MangaSmb {
         });
     }
 
+    /**
+     * Size and last-write time of one file, or null when it does not exist.
+     * Read from the parent's directory entry, so it costs no extra connection
+     * beyond the pooled share and never downloads the file itself.
+     *
+     * @return {@code {size, modifiedMs}}
+     */
+    public static long[] stat(Auth auth, String relativePath) throws Exception {
+        final String path = normalizePath(relativePath);
+        return withShare(auth, share -> {
+            int slash = path.lastIndexOf('/');
+            String folder = slash > 0 ? path.substring(0, slash) : "";
+            String name = slash > 0 ? path.substring(slash + 1) : path;
+            if (name.isEmpty()) {
+                return null;
+            }
+            for (FileIdBothDirectoryInformation info : share.list(folder)) {
+                if (name.equalsIgnoreCase(info.getFileName())) {
+                    return new long[]{info.getEndOfFile(), writeTimeMs(info)};
+                }
+            }
+            return null;
+        });
+    }
+
     /** Reads a small UTF-8 text file from the share (sync manifest). */
     public static String readText(Auth auth, String relativePath) throws Exception {
         final String path = normalizePath(relativePath);

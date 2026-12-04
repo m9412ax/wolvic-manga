@@ -54,6 +54,16 @@ public final class MangaReadingState {
     private static final String PREFS = "manga_reading_state";
     private static final String KEY_CHAPTERS = "chapters";
     private static final String KEY_HISTORY = "history";
+    /** "key\tdelTs" lines: deletions that must survive a sync round trip. */
+    private static final String KEY_TOMBSTONES = "tombstones";
+    /**
+     * A delete older than this is considered settled and its tombstone is
+     * dropped. 30 days is far longer than "I deleted it and immediately
+     * synced from the other device", which is the only case the tombstone has
+     * to win against.
+     */
+    private static final long TOMBSTONE_TTL_MS = 30L * 24 * 60 * 60 * 1000;
+    private static final int MAX_TOMBSTONES = 8000;
     /** History is imported in full from NeeView (12k+ rows); keep enough for
      *  every chapter the user has ever opened instead of truncating silently. */
     private static final int MAX_CHAPTERS = 16000;
@@ -198,6 +208,15 @@ public final class MangaReadingState {
     private final SharedPreferences mPrefs;
     private final LinkedHashMap<String, Chapter> mChapters = new LinkedHashMap<>();
     private final List<Record> mHistory = new ArrayList<>();
+    /**
+     * key → time the mark was deleted. A chapter is alive only while its own
+     * {@code ts} is newer than the tombstone, which is a pure function of the
+     * pair, so every device reaches the same verdict whatever order it sees
+     * the two in. Living here (not inside the mark) also means a tombstone
+     * survives merging, which a plain "remove the key" cannot express: the
+     * other devices would simply hand the mark back on the next sync.
+     */
+    private final LinkedHashMap<String, Long> mTombstones = new LinkedHashMap<>();
     private boolean mLoaded;
 
     private MangaReadingState(Context context) {
@@ -433,12 +452,22 @@ public final class MangaReadingState {
         }
         load();
         int changed = 0;
+        int buried = 0;
         for (Chapter in : incoming) {
             if (in == null || TextUtils.isEmpty(in.key)) {
                 continue;
             }
             if (in.total > 0 && in.page > in.total - 1) {
                 in.page = in.total - 1;
+            }
+            // A tombstone kills every copy of the mark that is not NEWER than
+            // the delete. This is what stops a deleted chapter from coming
+            // back from the PC history or from the other sync target: both
+            // simply hand us an old mark again.
+            Long del = mTombstones.get(in.key);
+            if (del != null && in.ts <= del) {
+                buried++;
+                continue;
             }
             Chapter local = mChapters.get(in.key);
             if (local == null) {
@@ -450,6 +479,9 @@ public final class MangaReadingState {
         }
         if (changed > 0) {
             saveChapters();
+        }
+        if (buried > 0) {
+            Log.i(TAG, "importChapters: " + buried + " restored marks stayed deleted");
         }
         return changed;
     }
@@ -559,14 +591,25 @@ public final class MangaReadingState {
         return importRecord(incoming);
     }
 
-    /** Drops one chapter's progress (file deleted / chapter removed). */
-    public void forget(String key) {        if (TextUtils.isEmpty(key)) {
+    /**
+     * Drops one chapter's progress (file deleted / progress reset) AND leaves
+     * a tombstone behind, otherwise the next sync would pull the mark back
+     * from the PC history or from the other destination.
+     */
+    public void forget(String key) {
+        if (TextUtils.isEmpty(key)) {
             return;
         }
         load();
-        if (mChapters.remove(key) != null) {
+        long now = System.currentTimeMillis();
+        mTombstones.put(key, now);
+        boolean changed = mChapters.remove(key) != null;
+        saveTombstones();
+        if (changed) {
             saveChapters();
         }
+        clearLegacyResume(key);
+        Log.i(TAG, "forget " + key + " (tombstone " + now + ")");
     }
 
     /** Drops every chapter under a folder, used when a folder is deleted. */
@@ -576,17 +619,112 @@ public final class MangaReadingState {
         }
         load();
         String pre = prefix.endsWith("/") ? prefix : prefix + "/";
+        long now = System.currentTimeMillis();
         boolean changed = false;
+        boolean tombstoned = false;
+        List<String> removed = new ArrayList<>();
         Iterator<String> it = mChapters.keySet().iterator();
         while (it.hasNext()) {
             String key = it.next();
             if (key.equals(prefix) || key.startsWith(pre)) {
                 it.remove();
+                removed.add(key);
+                mTombstones.put(key, now);
                 changed = true;
+                tombstoned = true;
             }
+        }
+        if (tombstoned) {
+            saveTombstones();
         }
         if (changed) {
             saveChapters();
+        }
+        for (String key : removed) {
+            clearLegacyResume(key);
+        }
+        if (changed) {
+            Log.i(TAG, "forgetPrefix " + prefix + " -> " + removed.size() + " tombstones");
+        }
+    }
+
+    // ----------------------------------------------------------- tombstones
+
+    /** Snapshot of every live tombstone (key → delete time). */
+    public java.util.Map<String, Long> tombstones() {
+        load();
+        return new java.util.LinkedHashMap<>(mTombstones);
+    }
+
+    public boolean hasTombstone(String key) {
+        if (TextUtils.isEmpty(key)) {
+            return false;
+        }
+        load();
+        return mTombstones.containsKey(key);
+    }
+
+    /**
+     * Merges remote tombstones: the newest delete time per key wins (max),
+     * then any mark not newer than its tombstone is dropped.
+     *
+     * <p>Deleting is therefore an ordinary convergent operation instead of a
+     * missing row, and it survives being merged in any order.
+     */
+    public int importTombstones(java.util.Map<String, Long> incoming) {
+        if (incoming == null || incoming.isEmpty()) {
+            return 0;
+        }
+        load();
+        int changed = 0;
+        for (java.util.Map.Entry<String, Long> e : incoming.entrySet()) {
+            String key = e.getKey();
+            Long del = e.getValue();
+            if (TextUtils.isEmpty(key) || del == null || del <= 0) {
+                continue;
+            }
+            Long local = mTombstones.get(key);
+            if (local == null || del > local) {
+                mTombstones.put(key, del);
+                changed++;
+            }
+            Chapter chapter = mChapters.get(key);
+            if (chapter != null && chapter.ts <= del) {
+                mChapters.remove(key);
+                changed++;
+                clearLegacyResume(key);
+                Log.i(TAG, "applied delete of " + key + " (" + del + ")");
+            }
+        }
+        if (changed > 0) {
+            saveTombstones();
+            saveChapters();
+        }
+        return changed;
+    }
+
+    /** Removes the reader's "chap:"/"page:" resume pointers for [key]. */
+    private void clearLegacyResume(String key) {
+        try {
+            SharedPreferences prefs = mContext.getSharedPreferences(
+                    MangaSettings.PROGRESS_PREFS, Context.MODE_PRIVATE);
+            SharedPreferences.Editor editor = prefs.edit();
+            editor.remove("page:" + key);
+            // "chap:<book>" = "<index>|<page>|<frac>\t<chapterKey>"
+            for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+                if (!entry.getKey().startsWith("chap:")
+                        || !(entry.getValue() instanceof String)) {
+                    continue;
+                }
+                String raw = (String) entry.getValue();
+                int tab = raw.indexOf('\t');
+                if (tab > 0 && raw.substring(tab + 1).equals(key)) {
+                    editor.remove(entry.getKey());
+                }
+            }
+            editor.apply();
+        } catch (Throwable e) {
+            Log.w(TAG, "clearLegacyResume: " + e.getMessage());
         }
     }
 
@@ -746,6 +884,24 @@ public final class MangaReadingState {
                 }
             }
         }
+        String stones = mPrefs.getString(KEY_TOMBSTONES, "");
+        if (!TextUtils.isEmpty(stones)) {
+            long cutoff = System.currentTimeMillis() - TOMBSTONE_TTL_MS;
+            for (String line : stones.split("\n")) {
+                String[] parts = line.split("\t");
+                if (parts.length < 2 || parts[0].isEmpty()) {
+                    continue;
+                }
+                try {
+                    long ts = Long.parseLong(parts[1]);
+                    if (ts <= cutoff) {
+                        continue;   // settled long ago
+                    }
+                    mTombstones.put(MangaSync.repairSmbKey(parts[0], settings), ts);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
     }
 
     private void saveChapters() {
@@ -777,6 +933,39 @@ public final class MangaReadingState {
                     .append(c.lastPage);
         }
         mPrefs.edit().putString(KEY_CHAPTERS, sb.toString()).apply();
+    }
+
+    /** Persists the tombstone ledger, dropping settled and surplus entries. */
+    private void saveTombstones() {
+        long cutoff = System.currentTimeMillis() - TOMBSTONE_TTL_MS;
+        Iterator<java.util.Map.Entry<String, Long>> it = mTombstones.entrySet().iterator();
+        while (it.hasNext()) {
+            if (it.next().getValue() <= cutoff) {
+                it.remove();
+            }
+        }
+        while (mTombstones.size() > MAX_TOMBSTONES) {
+            String oldestKey = null;
+            long oldest = Long.MAX_VALUE;
+            for (java.util.Map.Entry<String, Long> e : mTombstones.entrySet()) {
+                if (e.getValue() < oldest) {
+                    oldest = e.getValue();
+                    oldestKey = e.getKey();
+                }
+            }
+            if (oldestKey == null) {
+                break;
+            }
+            mTombstones.remove(oldestKey);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Map.Entry<String, Long> e : mTombstones.entrySet()) {
+            if (sb.length() > 0) {
+                sb.append('\n');
+            }
+            sb.append(clean(e.getKey())).append('\t').append(e.getValue());
+        }
+        mPrefs.edit().putString(KEY_TOMBSTONES, sb.toString()).apply();
     }
 
     private void saveHistory() {
