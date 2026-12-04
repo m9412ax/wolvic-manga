@@ -149,6 +149,12 @@ public final class Manga3DCutout {
         if (mask == null) {
             return null;
         }
+        // Grow the silhouette by two pixels before matting. The depth map
+        // cannot resolve a hair strand or a finger that is a few pixels wide,
+        // so a strict threshold would simply leave them out of the cut-out;
+        // grown, they are inside the mask and the guided filter pulls the
+        // boundary back onto the drawn edge using the artwork's own colours.
+        mask = dilate(mask, outW, outH, 2);
         if (maskOut != null) {
             dumpMask(mask, outW, outH, maskOut);
         }
@@ -404,6 +410,33 @@ public final class Manga3DCutout {
         return raw;
     }
 
+    /** 3x3 dilation, {@code passes} times. */
+    private static byte[] dilate(byte[] mask, int w, int h, int passes) {
+        byte[] cur = mask;
+        byte[] next = new byte[mask.length];
+        for (int pass = 0; pass < passes; pass++) {
+            for (int y = 0; y < h; y++) {
+                final int row = y * w;
+                final int up = Math.max(0, y - 1) * w;
+                final int dn = Math.min(h - 1, y + 1) * w;
+                for (int x = 0; x < w; x++) {
+                    final int l = Math.max(0, x - 1);
+                    final int r = Math.min(w - 1, x + 1);
+                    final boolean on = cur[row + x] != 0
+                            || cur[row + l] != 0 || cur[row + r] != 0
+                            || cur[up + x] != 0 || cur[dn + x] != 0
+                            || cur[up + l] != 0 || cur[up + r] != 0
+                            || cur[dn + l] != 0 || cur[dn + r] != 0;
+                    next[row + x] = (byte) (on ? 1 : 0);
+                }
+            }
+            final byte[] swap = cur;
+            cur = next;
+            next = swap;
+        }
+        return cur;
+    }
+
     /**
      * Turns the binary mask into an alpha channel that follows real colour
      * edges instead of the depth map's blocky contour.
@@ -499,7 +532,7 @@ public final class Manga3DCutout {
                 final int x1 = Math.min(sw - 1, x0 + 1);
                 final float q = (qq[r0 + x0] * (1 - tx) + qq[r0 + x1] * tx) * (1 - ty)
                         + (qq[r1 + x0] * (1 - tx) + qq[r1 + x1] * tx) * ty;
-                float t = (q - 0.35f) / 0.30f;
+                float t = (q - 0.32f) / 0.28f;
                 if (t < 0f) {
                     t = 0f;
                 } else if (t > 1f) {
