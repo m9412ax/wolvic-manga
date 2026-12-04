@@ -60,6 +60,12 @@ public:
   void UpdateWidgetRecursive(int32_t aHandle, const WidgetPlacementPtr& aPlacement);
   void RemoveWidget(int32_t aHandle);
   void RecreateWidgetSurface(int32_t aHandle);
+  // Turns a widget's composition layer into a per-eye side-by-side surface:
+  // the left half of the texture is shown to the left eye, the right half to
+  // the right eye, and the quad keeps its current world size so the two half
+  // images are stretched back to the original aspect. Used by the manga
+  // reader's 2D-to-3D mode; the widget itself paints both eyes side by side.
+  void SetWidgetStereo(int32_t aHandle, bool aStereo);
   void StartWidgetResize(int32_t aHandle, const vrb::Vector& aMaxSize, const vrb::Vector& aMinSize);
   void FinishWidgetResize(int32_t aHandle);
   void StartWidgetMove(int32_t aHandle, const int32_t aMoveBehaviour);

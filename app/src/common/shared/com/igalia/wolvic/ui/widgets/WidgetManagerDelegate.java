@@ -89,6 +89,8 @@ public interface WidgetManagerDelegate {
     void updateWidgetsPlacementTranslationZ();
     void updateVisibleWidgets();
     void recreateWidgetSurface(Widget aWidget);
+    /** Side-by-side stereo compositing for one widget (manga 2D→3D). */
+    void setWidgetStereo(@NonNull Widget aWidget, boolean aStereo);
     void startWidgetResize(WindowWidget aWidget);
     void finishWidgetResize(WindowWidget aWidget);
     void startWidgetMove(Widget aWidget, @WidgetMoveBehaviourFlags int aMoveBehaviour);

@@ -13,6 +13,8 @@ import android.graphics.BitmapRegionDecoder;
 import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.media.MediaPlayer;
 import android.os.Handler;
@@ -188,6 +190,38 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private final Runnable mChapterSaveTick = this::saveChapterProgress;
     private volatile int mLoadGeneration;
     private Bitmap mCurrent;
+
+    // ------------------------------------------------------ 2D→3D stereo
+    /** 3D mode switch (设置 → 漫画 → 2D 转 3D). */
+    private boolean m3dEnabled;
+    /** 0 = fast depth (392 px), 1 = fine depth (518 px). */
+    private int m3dMode;
+    /** Peak parallax as a fraction of the page width. */
+    private float m3dStrength;
+    /** Depth that sits exactly on the screen plane. */
+    private float m3dConvergence = 0.55f;
+    /** Pages ahead converted in the background, independent from 2D preload. */
+    private int m3dPreload;
+    /** Per page {left, right} eye images, keyed by page index. */
+    private android.util.LruCache<Integer, Bitmap[]> m3dCache;
+    private java.util.concurrent.ExecutorService m3dExecutor;
+    private final java.util.Set<Integer> m3dPending = new java.util.HashSet<>();
+    /** Bumped whenever the current page changes so stale conversions are dropped. */
+    private volatile int m3dToken;
+    /** True while the widget's composition layer is split per eye. */
+    private boolean mStereoLayerOn;
+    /** Eye images currently on screen (null = plain 2D). */
+    private Bitmap[] m3dEyes;
+    /** True while dispatchDraw paints two half-width passes. */
+    private boolean mStereoDraw;
+    /** Which eye the current dispatchDraw pass is painting. */
+    private int mStereoEye;
+    private final Paint m3dPaint = new Paint(Paint.FILTER_BITMAP_FLAG
+            | Paint.DITHER_FLAG);
+    /** Logged once so a missing model does not spam the reader log. */
+    private boolean m3dWarned;
+    /** Throttles the continuous-mode stereo refresh to once per ~8 frames. */
+    private long mLastStrip3dAt;
     private volatile boolean mDestroyed;
     private boolean mVideoCompleted;
 
@@ -469,6 +503,48 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
                 return Math.max(1, value.getByteCount() / 1024);
             }
         };
+
+        // 2D→3D: its own single-threaded worker and its own small cache, so a
+        // slow depth inference can never delay a page decode (the user asked
+        // for the 3D prefetch to stay independent from the 2D one).
+        reload3dSettings();
+        // 96 MB is roughly five converted pages at the 1024 px cap: enough for
+        // continuous mode's five slots plus a few single-page revisits.
+        m3dCache = new LruCache<Integer, Bitmap[]>(96 * 1024) {
+            @Override
+            protected int sizeOf(Integer key, Bitmap[] value) {
+                int kb = 0;
+                if (value != null) {
+                    for (Bitmap b : value) {
+                        if (b != null && !b.isRecycled()) {
+                            kb += b.getByteCount() / 1024;
+                        }
+                    }
+                }
+                return Math.max(1, kb);
+            }
+
+            @Override
+            protected void entryRemoved(boolean evicted, Integer key,
+                                        Bitmap[] oldValue, Bitmap[] newValue) {
+                if (evicted && oldValue != null && oldValue != m3dEyes) {
+                    for (Bitmap b : oldValue) {
+                        if (b != null && !b.isRecycled()) {
+                            b.recycle();
+                        }
+                    }
+                }
+            }
+        };
+        m3dExecutor = new ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(), r -> {
+                    Thread t = new Thread(r, "Manga3D");
+                    t.setPriority(Thread.NORM_PRIORITY - 1);
+                    return t;
+                });
+        if (m3dEnabled) {
+            m3dExecutor.execute(() -> Manga3DDepth.prepare(getContext()));
+        }
 
         mGestureDetector = new GestureDetector(getContext(), new GestureDetector.SimpleOnGestureListener() {
             @Override
@@ -1856,6 +1932,9 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         final int generation = ++mLoadGeneration;
         final int stripGeneration = ++mStripGeneration;
         mIndex = index;
+        // Any conversion still running belongs to the page we just left.
+        m3dToken++;
+        clearStereoVisual();
         mRequestedPageKey = null;
         mDecodePending = false;
         mVideoCompleted = false;
@@ -2070,6 +2149,9 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         } else {
             showHint("无法解码：" + mPages.get(mIndex).getName());
         }
+        if (bitmap != null) {
+            schedule3dForCurrent(bitmap);
+        }
         finishPageLoad(mLoadGeneration);
     }
 
@@ -2134,6 +2216,14 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         showOnPageImage(detail);
         applyImageTransform();
         mPageImage.post(this::applyImageTransform);
+        // The detail pass is sharper than the preview the eyes were built
+        // from; rebuild them so 3D keeps the extra resolution.
+        if (m3dEnabled && m3dCache != null && detail != preview
+                && detail.getWidth() > preview.getWidth()) {
+            m3dCache.remove(mIndex);
+            m3dToken++;
+            schedule3dForCurrent(detail);
+        }
         Log.i(TAG, "page detail index=" + mIndex + " size="
                 + detail.getWidth() + "x" + detail.getHeight());
     }
@@ -2152,6 +2242,449 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     }
 
     /** Verbose reader diagnostics, gated by 设置 → 漫画 · 高级 → 输出诊断日志. */
+    // ------------------------------------------------------------------
+    // 2D→3D stereo
+    // ------------------------------------------------------------------
+
+    /** Re-reads the 3D preferences; safe to call from any page turn. */
+    private void reload3dSettings() {
+        if (mSettings == null) {
+            return;
+        }
+        m3dEnabled = mSettings.bool(MangaSettings.READER_3D_ENABLED);
+        m3dMode = mSettings.integer(MangaSettings.READER_3D_MODE);
+        m3dStrength = Manga3DConverter.strengthFromPercent(
+                mSettings.integer(MangaSettings.READER_3D_STRENGTH));
+        m3dPreload = Math.max(0, Math.min(3,
+                mSettings.integer(MangaSettings.READER_3D_PRELOAD)));
+    }
+
+    /** 3D only applies to plain pages: video and the tiled canvas keep their
+     *  own rendering paths. Continuous mode is handled separately by
+     *  {@link MangaStripView} because it paints five page segments itself. */
+    private boolean stereoCapable() {
+        return m3dEnabled && m3dExecutor != null && !mDestroyed
+                && !isVideoPage() && !mTiledPage && !isContinuous();
+    }
+
+    private void setStereoLayer(boolean enabled) {
+        if (mStereoLayerOn == enabled) {
+            return;
+        }
+        mStereoLayerOn = enabled;
+        if (mWidgetManager != null) {
+            mWidgetManager.setWidgetStereo(this, enabled);
+        }
+    }
+
+    /** Drops the eye images and returns to plain 2D painting. */
+    private void clearStereoVisual() {
+        m3dEyes = null;
+        mStereoDraw = false;
+        mStereoEye = 0;
+        if (mPageImage != null && mPageImage.getVisibility() != View.VISIBLE) {
+            mPageImage.setVisibility(View.VISIBLE);
+        }
+        setStereoLayer(false);
+        if (!mDestroyed) {
+            invalidate();
+        }
+    }
+
+    /**
+     * Converts the page now on screen, or paints the cached result at once.
+     * The page stays 2D until the eyes are ready; switching later is a single
+     * invalidate, which is what "先以 2D 显示，加载完成再切 3D" asks for.
+     */
+    private void schedule3dForCurrent(Bitmap page) {
+        if (m3dEnabled && m3dExecutor != null && !mDestroyed && isContinuous()) {
+            refreshStrip3d();
+            return;
+        }
+        if (!stereoCapable()) {
+            clearStereoVisual();
+            return;
+        }
+        final int index = mIndex;
+        Bitmap[] cached = m3dCache != null ? m3dCache.get(index) : null;
+        if (cached != null && cached[0] != null && !cached[0].isRecycled()) {
+            apply3dForCurrent(index, cached);
+            prefetch3d(index);
+            return;
+        }
+        final int token = m3dToken;
+        final int[] size = eyeSizeFor(page.getWidth(), page.getHeight());
+        final int mode = m3dMode;
+        final float strength = m3dStrength;
+        final float convergence = m3dConvergence;
+        try {
+            m3dExecutor.execute(() -> {
+                Bitmap[] eyes = convert(page, size[0], size[1], mode, strength, convergence, index);
+                if (eyes == null) {
+                    return;
+                }
+                mMainHandler.post(() -> {
+                    if (mDestroyed || token != m3dToken || index != mIndex) {
+                        recycleEyes(eyes);
+                        return;
+                    }
+                    if (m3dCache != null) {
+                        m3dCache.put(index, eyes);
+                    }
+                    apply3dForCurrent(index, eyes);
+                    prefetch3d(index);
+                });
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "3D worker rejected the page", t);
+        }
+    }
+
+    /** Shared by the current page and the prefetcher. */
+    private Bitmap[] convert(Bitmap page, int w, int h, int mode,
+                             float strength, float convergence, int index) {
+        try {
+            Manga3DDepth.Depth depth = Manga3DDepth.estimate(getContext(), page, mode);
+            if (depth == null) {
+                warn3dOnce();
+                return null;
+            }
+            Bitmap[] eyes = Manga3DConverter.buildEyes(page, depth, w, h, strength, convergence);
+            diagnostic("3d page=" + index + " " + w + "x" + h + " mode=" + mode);
+            return eyes;
+        } catch (Throwable t) {
+            Log.w(TAG, "3D conversion failed for page " + index, t);
+            return null;
+        }
+    }
+
+    private void warn3dOnce() {
+        if (m3dWarned) {
+            return;
+        }
+        m3dWarned = true;
+        final String reason = Manga3DDepth.failureReason();
+        mMainHandler.post(() -> showHint(reason == null
+                ? "3D 模型不可用，已回退 2D" : "3D 模型不可用：" + reason));
+    }
+
+    private void apply3dForCurrent(int index, Bitmap[] eyes) {
+        if (eyes == null || mDestroyed || index != mIndex || !stereoCapable()) {
+            return;
+        }
+        m3dEyes = eyes;
+        mStereoDraw = true;
+        // The page is painted by dispatchDraw so the two passes can use
+        // different eye images; the ImageView must not paint over them.
+        if (mPageImage != null) {
+            mPageImage.setVisibility(View.INVISIBLE);
+        }
+        setStereoLayer(true);
+        invalidate();
+    }
+
+    private static void recycleEyes(Bitmap[] eyes) {
+        if (eyes == null) {
+            return;
+        }
+        for (Bitmap b : eyes) {
+            if (b != null && !b.isRecycled()) {
+                b.recycle();
+            }
+        }
+    }
+
+    /** Eye image size: the page's on-screen size, capped so a 4K scan does not
+     *  turn into four 40 MB bitmaps per page. */
+    private int[] eyeSizeFor(int w, int h) {
+        if (w <= 0 || h <= 0) {
+            return new int[]{16, 16};
+        }
+        final int cap = 1024;
+        float k = Math.min(1f, cap / (float) Math.max(w, h));
+        return new int[]{Math.max(16, Math.round(w * k)),
+                Math.max(16, Math.round(h * k))};
+    }
+
+    /**
+     * Converts the next few pages in the background. Deliberately independent
+     * from {@link #preloadNext()}: that one fills the flat Bitmap cache, this
+     * one fills {@link #m3dCache}. Continuous mode is the reason it exists - a
+     * page must already have its eyes ready before it scrolls into view,
+     * otherwise the second page would pop from 2D to 3D under the reader's
+     * eyes.
+     */
+    private void prefetch3d(int from) {
+        if (!m3dEnabled || m3dPreload <= 0 || m3dExecutor == null) {
+            return;
+        }
+        for (int k = 1; k <= m3dPreload; k++) {
+            final int index = from + k;
+            if (index < 0 || index >= mPages.size() || isVideoIndex(index)) {
+                continue;
+            }
+            if (m3dCache != null && m3dCache.get(index) != null) {
+                continue;
+            }
+            synchronized (m3dPending) {
+                if (!m3dPending.add(index)) {
+                    continue;
+                }
+            }
+            final int mode = m3dMode;
+            final float strength = m3dStrength;
+            final float convergence = m3dConvergence;
+            try {
+                m3dExecutor.execute(() -> {
+                try {
+                    if (mDestroyed || index >= mPages.size()) {
+                        return;
+                    }
+                    Bitmap page = mCache != null ? mCache.get(displayKey(index)) : null;
+                    if (page == null || page.isRecycled()) {
+                        page = decodePage(mPages.get(index), CONTINUOUS_PAGE_BYTES);
+                    }
+                    if (page == null || page.isRecycled()) {
+                        return;
+                    }
+                    final int[] size = eyeSizeFor(page.getWidth(), page.getHeight());
+                    Bitmap[] eyes = convert(page, size[0], size[1], mode,
+                            strength, convergence, index);
+                    if (eyes == null) {
+                        return;
+                    }
+                    final Bitmap[] result = eyes;
+                    mMainHandler.post(() -> {
+                        if (mDestroyed) {
+                            recycleEyes(result);
+                            return;
+                        }
+                        if (m3dCache == null) {
+                            recycleEyes(result);
+                            return;
+                        }
+                        Bitmap[] existing = m3dCache.get(index);
+                        if (existing == null) {
+                            m3dCache.put(index, result);
+                        } else {
+                            recycleEyes(result);
+                        }
+                    });
+                } catch (Throwable t) {
+                    Log.w(TAG, "3D prefetch failed for page " + index, t);
+                } finally {
+                    synchronized (m3dPending) {
+                        m3dPending.remove(index);
+                    }
+                }
+            });
+            } catch (Throwable t) {
+                synchronized (m3dPending) {
+                    m3dPending.remove(index);
+                }
+            }
+        }
+    }
+
+    /**
+     * Continuous mode: the strip view paints five pages, so each slot needs its
+     * own pair of eyes. Slots whose conversion is still running keep the flat
+     * page for now - the moment it lands the slot switches to 3D, which is what
+     * makes the SECOND page already be 3D when the reader scrolls onto it.
+     */
+    private void refreshStrip3d() {
+        if (mStripView == null || mDestroyed || !isContinuous()) {
+            return;
+        }
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - mLastStrip3dAt < 120L) {
+            return;
+        }
+        mLastStrip3dAt = now;
+        if (!m3dEnabled || m3dExecutor == null) {
+            mStripView.setStereoOn(false);
+            if (mStereoDraw) {
+                mStereoDraw = false;
+                setStereoLayer(false);
+                invalidate();
+            }
+            return;
+        }
+        final Bitmap[][] eyes = new Bitmap[5][];
+        boolean any = false;
+        for (int slot = 0; slot < 5; slot++) {
+            int idx = mIndex + (slot - 2);
+            if (idx < 0 || idx >= mPages.size() || isVideoIndex(idx)) {
+                continue;
+            }
+            Bitmap[] e = m3dCache != null ? m3dCache.get(idx) : null;
+            if (e != null) {
+                eyes[slot] = e;
+                any = true;
+            } else {
+                requestStrip3d(slot, idx);
+            }
+        }
+        mStripView.setStereoEyes(eyes);
+        mStripView.setStereoOn(any);
+        mStereoDraw = any;
+        setStereoLayer(any);
+        if (any) {
+            invalidate();
+        }
+        if (!any) {
+            invalidate();
+        }
+    }
+
+    /** Converts one strip slot in the background (page index already resolved). */
+    private void requestStrip3d(int slot, int index) {
+        if (mStripView == null || mStripView.getWidth() <= 0) {
+            return;
+        }
+        Bitmap base = mStripSegments[slot];
+        if (base == null || base.isRecycled()) {
+            return;
+        }
+        synchronized (m3dPending) {
+            if (!m3dPending.add(index)) {
+                return;
+            }
+        }
+        final int eyeW = Math.max(320, Math.min(1024, mStripView.getWidth()));
+        final int eyeH = Math.max(16,
+                Math.round(eyeW * base.getHeight() / (float) base.getWidth()));
+        final int mode = m3dMode;
+        final float strength = m3dStrength;
+        final float convergence = m3dConvergence;
+        m3dExecutor.execute(() -> {
+            try {
+                if (mDestroyed) {
+                    return;
+                }
+                Bitmap[] eyes = convert(base, eyeW, eyeH, mode, strength, convergence, index);
+                if (eyes == null) {
+                    return;
+                }
+                final Bitmap[] result = eyes;
+                mMainHandler.post(() -> {
+                    if (mDestroyed) {
+                        recycleEyes(result);
+                        return;
+                    }
+                    if (m3dCache == null) {
+                        recycleEyes(result);
+                        return;
+                    }
+                    Bitmap[] existing = m3dCache.get(index);
+                    if (existing == null) {
+                        m3dCache.put(index, result);
+                    } else {
+                        recycleEyes(result);
+                    }
+                    refreshStrip3d();
+                });
+            } catch (Throwable t) {
+                Log.w(TAG, "3D strip conversion failed for page " + index, t);
+            } finally {
+                synchronized (m3dPending) {
+                    m3dPending.remove(index);
+                }
+            }
+        });
+    }
+
+    /** Offset of the page ImageView inside this widget, for manual painting. */
+    private void pageImageOffset(float[] out) {
+        float x = 0f;
+        float y = 0f;
+        View v = mPageImage;
+        while (v != null && v != this) {
+            x += v.getLeft();
+            y += v.getTop();
+            android.view.ViewParent p = v.getParent();
+            v = (p instanceof View) ? (View) p : null;
+        }
+        out[0] = x;
+        out[1] = y;
+    }
+
+    private final float[] m3dOffset = new float[2];
+    private final RectF m3dDst = new RectF();
+
+    private void drawStereoPage(Canvas canvas) {
+        if (m3dEyes == null || mStereoEye < 0 || mStereoEye > 1) {
+            return;
+        }
+        Bitmap eye = m3dEyes[mStereoEye];
+        if (eye == null || eye.isRecycled() || mDisplayWidth <= 0 || mDisplayHeight <= 0) {
+            return;
+        }
+        pageImageOffset(m3dOffset);
+        m3dDst.set(0f, 0f, mDisplayWidth, mDisplayHeight);
+        canvas.save();
+        canvas.translate(m3dOffset[0], m3dOffset[1]);
+        canvas.concat(mMatrix);
+        canvas.drawBitmap(eye, null, m3dDst, m3dPaint);
+        canvas.restore();
+    }
+
+    /**
+     * Draws the whole widget twice, once per eye, each pass squeezed into half
+     * the width. The composition layer above shows each half to one eye only
+     * (see {@link com.igalia.wolvic.manga.Manga3DDepth} users / native
+     * SetWidgetStereo), so what the eye sees is a full-width page again.
+     */
+    @Override
+    protected void dispatchDraw(Canvas canvas) {
+        if (!mStereoDraw || mDestroyed) {
+            super.dispatchDraw(canvas);
+            return;
+        }
+        final int w = getWidth();
+        final int h = getHeight();
+        if (w < 4 || h < 4) {
+            super.dispatchDraw(canvas);
+            return;
+        }
+        final int half = w / 2;
+        final boolean strip = isContinuous();
+        for (int eye = 0; eye < 2; eye++) {
+            canvas.save();
+            canvas.clipRect(eye * half, 0, eye * half + half, h);
+            canvas.translate(eye * half, 0);
+            canvas.scale(0.5f, 1f);
+            mStereoEye = eye;
+            if (strip) {
+                if (mStripView != null) {
+                    mStripView.setStereoEye(eye);
+                }
+            } else {
+                drawStereoPage(canvas);
+            }
+            super.dispatchDraw(canvas);
+            canvas.restore();
+        }
+        mStereoEye = 0;
+        if (strip && mStripView != null) {
+            mStripView.setStereoEye(0);
+        }
+    }
+
+    /** Releases the worker and the layer state when the reader goes away. */
+    private void release3d() {
+        setStereoLayer(false);
+        m3dEyes = null;
+        mStereoDraw = false;
+        if (m3dCache != null) {
+            m3dCache.evictAll();
+        }
+        if (m3dExecutor != null) {
+            m3dExecutor.shutdownNow();
+            m3dExecutor = null;
+        }
+    }
+
     private void diagnostic(String message) {
         if (mSettings != null && mSettings.bool(MangaSettings.ADV_LOGGING)) {
             Log.d(TAG, message);
@@ -2790,6 +3323,15 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         if (mStripView == null) {
             return;
         }
+        if (!visible && mStereoDraw && isContinuous()) {
+            // Leaving the long-strip canvas: drop the strip's stereo state so
+            // the single-page path starts from a clean 2D frame.
+            mStereoDraw = false;
+            setStereoLayer(false);
+            if (mPageImage != null) {
+                mPageImage.setVisibility(VISIBLE);
+            }
+        }
         mStripView.setVisibility(visible ? VISIBLE : GONE);
         if (!visible) {
             mStripView.setStrip(new Bitmap[5], 1.0f, 1.0f, 0.0f);
@@ -2918,6 +3460,8 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         // appearing narrow and jumping big near the middle. Pan is carried so
         // pointer-anchored / trigger-drag zoom works in continuous mode too.
         mStripView.setStripFill(mStripSegments, mZoom, mStripOffset, mPanX, mPanY);
+        // Keep the per-slot eye images in sync with the pages now on screen.
+        refreshStrip3d();
     }
 
     /** Scrolls the long strip. Positive delta moves down the comic (content
@@ -3110,6 +3654,21 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         }
         // READER_RENDER_SCALE may have changed: re-evaluate the resample.
         applyImageTransform();
+        // 3D preferences may have changed while the settings panel was open.
+        boolean was3d = m3dEnabled;
+        reload3dSettings();
+        if (was3d != m3dEnabled || m3dEnabled) {
+            if (m3dEnabled && m3dExecutor != null) {
+                m3dExecutor.execute(() -> Manga3DDepth.prepare(getContext()));
+            }
+            // displayWidth is zeroed at the start of every page turn, so this
+            // only fires for a genuine settings change, never mid-turn.
+            if (mCurrent != null && !mCurrent.isRecycled()
+                    && mDisplayWidth > 0 && mDisplayHeight > 0) {
+                m3dToken++;
+                schedule3dForCurrent(mCurrent);
+            }
+        }
     }
 
     private void applyImageTransform() {
@@ -6025,6 +6584,8 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         if (aHideFlags == REMOVE_WIDGET && !mDestroyed) {
             mDestroyed = true;
             mLoadGeneration++;
+            m3dToken++;
+            release3d();
             cancelAuto();
             stopJoyTick();
             stopVideo(true);

@@ -1570,6 +1570,28 @@ BrowserWorld::RecreateWidgetSurface(int32_t aHandle) {
 }
 
 void
+BrowserWorld::SetWidgetStereo(int32_t aHandle, bool aStereo) {
+  ASSERT_ON_RENDER_THREAD();
+  WidgetPtr widget = m.GetWidget(aHandle);
+  if (!widget) {
+    return;
+  }
+  VRLayerSurfacePtr layer = widget->GetLayer();
+  if (!layer) {
+    return;
+  }
+  if (aStereo) {
+    layer->SetTextureRect(device::Eye::Left, device::EyeRect(0.0f, 0.0f, 0.5f, 1.0f));
+    layer->SetTextureRect(device::Eye::Right, device::EyeRect(0.5f, 0.0f, 0.5f, 1.0f));
+    layer->SetUseSameLayerForBothEyes(false);
+  } else {
+    layer->SetTextureRect(device::Eye::Left, device::EyeRect(0.0f, 0.0f, 1.0f, 1.0f));
+    layer->SetTextureRect(device::Eye::Right, device::EyeRect(0.0f, 0.0f, 1.0f, 1.0f));
+    layer->SetUseSameLayerForBothEyes(true);
+  }
+}
+
+void
 BrowserWorld::StartWidgetResize(int32_t aHandle, const vrb::Vector& aMaxSize, const vrb::Vector& aMinSize) {
   ASSERT_ON_RENDER_THREAD();
   WidgetPtr widget = m.GetWidget(aHandle);
@@ -2197,6 +2219,11 @@ JNI_METHOD(void, removeWidgetNative)
 JNI_METHOD(void, recreateWidgetSurfaceNative)
 (JNIEnv*, jobject, jint aHandle) {
   crow::BrowserWorld::Instance().RecreateWidgetSurface(aHandle);
+}
+
+JNI_METHOD(void, setWidgetStereoNative)
+(JNIEnv*, jobject, jint aHandle, jboolean aStereo) {
+  crow::BrowserWorld::Instance().SetWidgetStereo(aHandle, aStereo == JNI_TRUE);
 }
 
 JNI_METHOD(void, startWidgetResizeNative)

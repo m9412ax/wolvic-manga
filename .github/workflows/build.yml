@@ -81,6 +81,32 @@ jobs:
           printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
           keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey
 
+      # 2D→3D reading needs a depth network in assets. It is ~25 MB, above the
+      # comfortable size for a git blob, so it is fetched here instead of being
+      # committed. Cached across runs; a manual override can drop a file at
+      # app/src/main/assets/manga3d/dav2s.onnx and the step will keep it.
+      - name: Fetch 2D→3D depth model
+        run: |
+          set -euo pipefail
+          DEST=app/src/main/assets/manga3d
+          mkdir -p "$DEST"
+          if [ -s "$DEST/dav2s.onnx" ]; then
+            echo "Depth model already present, keeping it."
+            exit 0
+          fi
+          URL_PRIMARY="https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx"
+          URL_MIRROR="https://hf-mirror.com/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx"
+          for url in "$URL_PRIMARY" "$URL_MIRROR"; do
+            echo "Trying $url"
+            if curl -fL --retry 3 --retry-delay 4 --connect-timeout 20 -m 600 "$url" -o "$DEST/dav2s.onnx"; then
+              if [ "$(stat -c%s "$DEST/dav2s.onnx")" -gt 5000000 ]; then
+                break
+              fi
+            fi
+          done
+          test -s "$DEST/dav2s.onnx"
+          ls -la "$DEST"
+
       - name: Build ${{ inputs.flavour }} Flavour
         run: ./gradlew ${{ inputs.flavour }}
 

@@ -610,6 +610,9 @@ android {
         noCompress 'ja'
         noCompress 'dat'
         noCompress 'bin'
+        // 2D→3D depth model: keep it uncompressed so AssetManager can hand the
+        // bytes to ORT without an inflate pass on every reader start-up.
+        noCompress 'onnx'
     }
 
 }
@@ -713,6 +716,10 @@ dependencies {
     jnaForTest libs.jna
     testImplementation files { configurations.jnaForTest.copyRecursive().files }
     testImplementation libs.work.testing
+
+    // 2D→3D: on-device monocular depth (Depth-Anything-V2-Small via ORT).
+    // CPU-only; the model itself is downloaded into assets at build time.
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'
 
     // Vosk
     implementation libs.vosk

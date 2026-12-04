@@ -72,6 +72,16 @@ public final class MangaSettings {
     public static final String READER_TRANSITION = "reader_transition";
     public static final String READER_BACKGROUND = "reader_background";
     public static final String READER_DOUBLE_PAGE = "reader_double_page";
+    /** 2D→3D stereo reading. Off by default: it costs one neural inference
+     *  per page and needs the depth model in the APK. */
+    public static final String READER_3D_ENABLED = "reader_3d_enabled";
+    /** Depth quality: 0 = fast (392 px, near instant), 1 = fine (518 px). */
+    public static final String READER_3D_MODE = "reader_3d_mode";
+    /** Peak parallax in percent (10..100). */
+    public static final String READER_3D_STRENGTH = "reader_3d_strength";
+    /** How many pages AHEAD to convert in the background, 0..3. Independent
+     *  from {@link #READER_PRELOAD}, which only decodes flat bitmaps. */
+    public static final String READER_3D_PRELOAD = "reader_3d_preload";
     /** Persistent window/canvas size multiplier. Unlike the temporary image
      *  zoom, this survives page changes and restarts. */
     public static final String READER_CANVAS_SCALE = "reader_canvas_scale";
@@ -386,6 +396,12 @@ public final class MangaSettings {
                 return 8;
             case READER_PRELOAD:
                 return 4;
+            case READER_3D_MODE:
+                return 0;
+            case READER_3D_STRENGTH:
+                return 50;
+            case READER_3D_PRELOAD:
+                return 2;
             case READER_RENDER_SCALE:
                 return 100;
             case READER_RENDER_MULT:

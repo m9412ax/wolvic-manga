@@ -2072,6 +2072,11 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
     }
 
     @Override
+    public void setWidgetStereo(@NonNull Widget aWidget, boolean aStereo) {
+        queueRunnable(() -> setWidgetStereoNative(aWidget.getHandle(), aStereo));
+    }
+
+    @Override
     public void startWidgetResize(final WindowWidget aWidget) {
         if (aWidget == null) {
             return;
@@ -3011,6 +3016,7 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
     private native void updateVisibleWidgetsNative();
     private native void removeWidgetNative(int aHandle);
     private native void recreateWidgetSurfaceNative(int aHandle);
+    private native void setWidgetStereoNative(int aHandle, boolean aStereo);
     private native void startWidgetResizeNative(int aHandle, float maxWidth, float maxHeight, float minWidth, float minHeight);
     private native void finishWidgetResizeNative(int aHandle);
     private native void startWidgetMoveNative(int aHandle, int aMoveBehaviour);

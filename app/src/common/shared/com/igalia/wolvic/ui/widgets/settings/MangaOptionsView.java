@@ -180,8 +180,16 @@ public class MangaOptionsView extends SettingsView
         switchRow("显示页码", MangaSettings.READER_SHOW_PAGE_NUMBER);
         switchRow("保持屏幕常亮", MangaSettings.READER_KEEP_AWAKE);
 
-        section("视频与媒体");
-        switchRow("视频自动播放", MangaSettings.READER_VIDEO_AUTOPLAY);
+        section("2D 转 3D 立体");
+        switchRow("开启 2D 转 3D（左右眼立体）", MangaSettings.READER_3D_ENABLED);
+        radio("3D 深度质量", MangaSettings.READER_3D_MODE,
+                new String[]{"流畅（392 px，几乎即时）", "精细（518 px，边缘更准）"},
+                new int[]{0, 1});
+        percentSlider("3D 强度（视差大小）", MangaSettings.READER_3D_STRENGTH, 10, 100);
+        radio("3D 预读页数（当前页之后）", MangaSettings.READER_3D_PRELOAD,
+                new String[]{"不预读", "1 页", "2 页", "3 页"}, new int[]{0, 1, 2, 3});
+
+        section("视频与媒体");        switchRow("视频自动播放", MangaSettings.READER_VIDEO_AUTOPLAY);
         switchRow("播完自动切到下一页", MangaSettings.READER_VIDEO_NEXT_ON_END);
         switchRow("恢复视频播放进度", MangaSettings.READER_VIDEO_RESUME);
     }

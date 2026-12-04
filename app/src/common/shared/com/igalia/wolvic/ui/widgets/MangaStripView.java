@@ -30,6 +30,12 @@ public class MangaStripView extends View {
 
     /** [index-2, index-1, index, index+1, index+2] */
     private final Bitmap[] mSegments = new Bitmap[5];
+    /** Stereo eye images for the same five slots: [slot][0 = left, 1 = right].
+     *  A null entry means "this page has not been converted yet" and the flat
+     *  segment is drawn instead, so scrolling never blocks on the converter. */
+    private Bitmap[][] mStereo;
+    private boolean mStereoOn = false;
+    private int mStereoEye = 0;
     // FILTER_BITMAP_FLAG keeps scaled tiles smooth; DITHER_FLAG was dropped
     // because per-frame dithering of large bitmaps cost measurable GPU time
     // during continuous scrolling with no visible benefit on line art.
@@ -62,6 +68,8 @@ public class MangaStripView extends View {
      *  with our step-halving filter gives the GPU a near 1:1 texture, so the
      *  sampling problem disappears (and the frame gets cheaper too). */
     private final Bitmap[] mDisp = new Bitmap[5];
+    /** Source actually backing mDisp[slot] (flat segment or eye image). */
+    private final Bitmap[] mDispSrc = new Bitmap[5];
     private final float[] mDispK = new float[5];      // disp.width / source.width
     private final int[] mDispTarget = new int[5];     // requested disp width
     private final java.util.concurrent.ExecutorService mScaler =
@@ -109,6 +117,7 @@ public class MangaStripView extends View {
 
     private void dropDisp(int slot) {
         mDisp[slot] = null;
+        mDispSrc[slot] = null;
         mDispK[slot] = 1f;
         mDispTarget[slot] = 0;
     }
@@ -148,7 +157,7 @@ public class MangaStripView extends View {
             q = 0.0625f;
         }
         Bitmap cached = mDisp[slot];
-        if (cached != null && !cached.isRecycled()
+        if (cached != null && !cached.isRecycled() && mDispSrc[slot] == src
                 && Math.abs(mDispK[slot] - q) < 0.03f) {
             return cached;
         }
@@ -170,12 +179,13 @@ public class MangaStripView extends View {
                 final Bitmap result = out;
                 mMain.post(() -> {
                     // The slot may have been re-seeded (page turn) meanwhile.
-                    if (mSegments[slot] != source
+                    if (segmentFor(slot) != source
                             || result.isRecycled()
                             || mDispTarget[slot] != target) {
                         return;
                     }
                     mDisp[slot] = result;
+                    mDispSrc[slot] = source;
                     mDispK[slot] = result.getWidth() / (float) source.getWidth();
                     postInvalidateOnAnimation();
                 });
@@ -184,8 +194,7 @@ public class MangaStripView extends View {
         return cached != null && !cached.isRecycled() ? cached : src;
     }
 
-    public void setStrip(Bitmap[] segments, float scale, float zoom, float offset) {
-        boolean changed = mScale != (scale > 0 ? scale : 1.0f)
+    public void setStrip(Bitmap[] segments, float scale, float zoom, float offset) {        boolean changed = mScale != (scale > 0 ? scale : 1.0f)
                 || mZoom != (zoom > 0 ? zoom : 1.0f);
         for (int i = 0; i < 5; i++) {
             Bitmap b = segments != null && i < segments.length
@@ -215,6 +224,57 @@ public class MangaStripView extends View {
     /** Fill-width mode: each page fills the canvas width using its OWN width,
      *  so a small page is full-width from the moment it appears. Also carries
      *  a pan offset for pointer-anchored / trigger-drag zoom in continuous mode. */
+    /** Stereo eye images for the five slots, in the same order as the strip.
+     *  Pass {@code null} entries for pages still converting. */
+    public void setStereoEyes(Bitmap[][] eyes) {
+        boolean changed = false;
+        if (mStereo == null) {
+            mStereo = new Bitmap[5][];
+            changed = true;
+        }
+        for (int i = 0; i < 5; i++) {
+            Bitmap[] e = (eyes != null && i < eyes.length) ? eyes[i] : null;
+            if (mStereo[i] != e) {
+                mStereo[i] = e;
+                dropDisp(i);
+                changed = true;
+            }
+        }
+        if (changed) {
+            postInvalidateOnAnimation();
+        }
+    }
+
+    public void setStereoOn(boolean on) {
+        if (mStereoOn != on) {
+            mStereoOn = on;
+            postInvalidateOnAnimation();
+        }
+    }
+
+    public boolean isStereoOn() {
+        return mStereoOn;
+    }
+
+    /** Selects which eye the next draw pass paints (driven by the host's two
+     *  half-width passes). */
+    public void setStereoEye(int eye) {
+        mStereoEye = eye == 1 ? 1 : 0;
+    }
+
+    /** The flat page actually being painted for a slot: the eye image when
+     *  available, the plain segment otherwise. */
+    private Bitmap segmentFor(int slot) {
+        Bitmap flat = mSegments[slot];
+        if (mStereoOn && mStereo != null && mStereo[slot] != null) {
+            Bitmap eye = mStereo[slot][mStereoEye];
+            if (eye != null && !eye.isRecycled()) {
+                return eye;
+            }
+        }
+        return flat;
+    }
+
     public void setStripFill(Bitmap[] segments, float zoom, float offset,
                              float panX, float panY) {
         boolean changed = !mFillWidth || mZoom != (zoom > 0 ? zoom : 1.0f)
@@ -368,29 +428,35 @@ public class MangaStripView extends View {
         }
 
         for (int i = 0; i < 5; i++) {
-            Bitmap full = mSegments[i];
-            if (full == null || full.isRecycled()) {
+            // Geometry always follows the flat segment so a smaller eye image
+            // never changes the strip's layout; only the pixels drawn differ.
+            Bitmap base = mSegments[i];
+            if (base == null || base.isRecycled()) {
                 continue;
+            }
+            Bitmap full = segmentFor(i);
+            if (full == null || full.isRecycled()) {
+                full = base;
             }
             // In fill-width mode each page uses its OWN width scale, so every
             // page is full-canvas-width from the first pixel (small pages no
             // longer appear narrow and jump big near the middle). Otherwise
             // all pages share the current-page scale.
             final float siFull = mFillWidth
-                    ? (vw / (float) full.getWidth()) * mZoom : s;
-            float h = full.getHeight() * siFull;
+                    ? (vw / (float) base.getWidth()) * mZoom : s;
+            float h = base.getHeight() * siFull;
             if (tops[i] >= vh || tops[i] + h <= 0) {
                 continue;
             }
             // Near 1:1 we draw the page as decoded; when it is shown much
             // smaller we draw a prefiltered copy of the same picture.
             Bitmap b = dispFor(i, full, siFull);
-            float k = b.getWidth() / (float) full.getWidth();
+            float k = b.getWidth() / (float) base.getWidth();
             if (k <= 0.001f) {
                 k = 1f;
             }
             final float si = siFull / k;             // view px per drawn px
-            float w = b.getWidth() * si;
+            float w = base.getWidth() * si;
             float leftF = (vw - w) / 2.0f + (mFillWidth ? mPanX : 0f);
             float topShift = mFillWidth ? mPanY : 0f;
             float visibleTop = Math.max(0f, -tops[i] - topShift);
