@@ -2407,6 +2407,12 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         m3dEyes = null;
         mStereoDraw = false;
         mStereoEye = 0;
+        if (mStereoView != null && mStereoView.getVisibility() != View.GONE) {
+            mStereoView.setVisibility(View.GONE);
+        }
+        if (mPageImage != null && mPageImage.getVisibility() != View.VISIBLE) {
+            mPageImage.setVisibility(View.VISIBLE);
+        }
         setStereoLayer(false);
         if (mStripView != null) {
             mStripView.setStereoOn(false);
@@ -2826,11 +2832,11 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private final float[] m3dOffset = new float[2];
     private final RectF m3dDst = new RectF();
 
-    private void drawStereoPage(Canvas canvas) {
-        if (m3dEyes == null || mStereoEye < 0 || mStereoEye > 1) {
+    private void drawStereoPage(Canvas canvas, int eyeIndex) {
+        if (m3dEyes == null || eyeIndex < 0 || eyeIndex > 1) {
             return;
         }
-        Bitmap eye = m3dEyes[mStereoEye];
+        Bitmap eye = m3dEyes[eyeIndex];
         if (eye == null || eye.isRecycled() || mDisplayWidth <= 0 || mDisplayHeight <= 0) {
             return;
         }
@@ -2851,68 +2857,12 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
      */
     @Override
     protected void dispatchDraw(Canvas canvas) {
-        if (!mStereoDraw || mDestroyed) {
-            super.dispatchDraw(canvas);
-            return;
-        }
-        final boolean continuous = isContinuous();
-        final boolean strip = continuous && mStripView != null
-                && mStripView.isStereoOn();
-        // A stale flag from the other mode must never halve the picture: with
-        // no stereo source there is nothing to fill the right half with.
-        if (continuous && !strip) {
-            super.dispatchDraw(canvas);
-            return;
-        }
-        // Nothing to paint yet (no eye images, or the page size is not known
-        // during a turn). Painting blank halves reads as a black screen, so
-        // stay on the plain page until the conversion lands.
-        if (!strip && (m3dEyes == null || m3dEyes[0] == null || m3dEyes[0].isRecycled()
-                || mDisplayWidth <= 0 || mDisplayHeight <= 0)) {
-            if (mPageImage != null && mPageImage.getVisibility() != View.VISIBLE) {
-                mPageImage.setVisibility(View.VISIBLE);
-            }
-            if (mStereoLayerOn) {
-                setStereoLayer(false);
-            }
-            super.dispatchDraw(canvas);
-            return;
-        }
-        final int w = getWidth();
-        final int h = getHeight();
-        if (w < 4 || h < 4) {
-            super.dispatchDraw(canvas);
-            return;
-        }
-        final int half = w / 2;
-        if (!mStereoGeomLogged) {
-            mStereoGeomLogged = true;
-            Log.i(TAG, "stereo draw view=" + w + "x" + h + " half=" + half
-                    + " display=" + mDisplayWidth + "x" + mDisplayHeight
-                    + " eye=" + (m3dEyes != null && m3dEyes[0] != null
-                        ? m3dEyes[0].getWidth() + "x" + m3dEyes[0].getHeight() : "none")
-                    + " strip=" + strip
-                    + " imageVis=" + (mPageImage != null ? mPageImage.getVisibility() : -1));
-        }
-        for (int eye = 0; eye < 2; eye++) {
-            canvas.save();
-            canvas.clipRect(eye * half, 0, eye * half + half, h);
-            canvas.translate(eye * half, 0);
-            canvas.scale(0.5f, 1f);
-            mStereoEye = eye;
-            if (strip && mStripView != null) {
-                mStripView.setStereoEye(eye);
-            }
-            // The eye image is painted from drawChild() so it lands above the
-            // page container but below the overlays; drawing it here would put
-            // it under readerRoot's opaque background.
-            super.dispatchDraw(canvas);
-            canvas.restore();
-        }
-        mStereoEye = 0;
-        if (strip && mStripView != null) {
-            mStripView.setStereoEye(0);
-        }
+        // Children paint themselves. The stereo pair is produced inside the
+        // child that owns the page content: a hardware display list is
+        // recorded once per invalidate and replayed unchanged for every pass,
+        // so repainting children twice per frame would repeat one eye in both
+        // halves instead of showing two.
+        super.dispatchDraw(canvas);
     }
 
     /** Renders this widget into a bitmap so the texture content can be checked
@@ -6972,8 +6922,22 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
 
         @Override
         protected void onDraw(Canvas canvas) {
-            if (mStereoDraw && !mDestroyed) {
-                drawStereoPage(canvas);
+            if (!mStereoDraw || mDestroyed || m3dEyes == null) {
+                return;
+            }
+            final int w = getWidth();
+            final int h = getHeight();
+            if (w < 4 || h < 4) {
+                return;
+            }
+            final float half = w / 2f;
+            for (int eye = 0; eye < 2; eye++) {
+                canvas.save();
+                canvas.clipRect(eye * half, 0f, eye * half + half, h);
+                canvas.translate(eye * half, 0f);
+                canvas.scale(0.5f, 1f);
+                drawStereoPage(canvas, eye);
+                canvas.restore();
             }
         }
     }

@@ -359,7 +359,32 @@ public class MangaStripView extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
-        super.onDraw(canvas);
+        if (mStereoOn && mStereo != null) {
+            // Both eyes are painted inside this single recording: a child's
+            // display list is replayed as-is, so painting one eye per parent
+            // pass would just repeat the first eye in both halves.
+            final float vw = getWidth();
+            final float vh = getHeight();
+            if (vw <= 0 || vh <= 0) {
+                return;
+            }
+            final float half = vw / 2f;
+            for (int eye = 0; eye < 2; eye++) {
+                mStereoEye = eye;
+                canvas.save();
+                canvas.clipRect(eye * half, 0f, eye * half + half, vh);
+                canvas.translate(eye * half, 0f);
+                canvas.scale(0.5f, 1f);
+                drawStrip(canvas);
+                canvas.restore();
+            }
+            mStereoEye = 0;
+            return;
+        }
+        drawStrip(canvas);
+    }
+
+    private void drawStrip(Canvas canvas) {
         final float vw = getWidth();
         final float vh = getHeight();
         if (vw <= 0 || vh <= 0) {
