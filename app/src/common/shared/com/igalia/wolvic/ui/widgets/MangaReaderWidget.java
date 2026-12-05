@@ -212,6 +212,11 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
 
     /** Head pose the spatial pair on screen was built for; null when idle. */
     private float[] m3dPose;
+    /** Calibration eye distance (panel widths) the spatial surface was built
+     *  with, and the page it belongs to. Fixed per page: that is what makes
+     *  leaning in change the picture instead of the picture following the head. */
+    private volatile float m3dRefZ;
+    private volatile int m3dRefPage = -1;
     private boolean m3dTracking;
     private final Runnable m3dPoseTick = this::tickSpatialPose;
     /** Pages ahead converted in the background, independent from 2D preload. */
@@ -2510,6 +2515,26 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         mMainHandler.postDelayed(m3dPoseTick, 140);
     }
 
+    /**
+     * Calibration eye distance for a page, in panel widths.
+     *
+     * <p>The surface is reprojected so that from the calibration eye the page
+     * looks exactly like the flat artwork, so this has to be the distance the
+     * reader is actually at - a fixed guess squeezes or stretches the whole
+     * picture. It is taken once per page and then held: moving closer has to
+     * change the view, not re-fit it.
+     */
+    private float spatialRefZ(int index, float[] pose) {
+        if (m3dRefPage != index || m3dRefZ <= 0f) {
+            final float panelW = pose[12];
+            final float z = panelW > 0.01f ? Math.abs(pose[2]) / panelW : 1f;
+            m3dRefZ = Math.max(0.5f, Math.min(4f, z));
+            m3dRefPage = index;
+            Log.i(TAG, "spatial ref " + m3dRefZ + " for page " + index);
+        }
+        return m3dRefZ;
+    }
+
     private boolean poseMoved(float[] pose) {
         float dp = 0f;
         for (int i = 0; i < 3; i++) {
@@ -2550,7 +2575,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
                     }
                     if (depth != null) {
                         eyes = Manga3DSpatial.buildEyes(page, depth, size[0], size[1],
-                                pose, strength, convergence);
+                                pose, strength, convergence, spatialRefZ(index, pose));
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "spatial refresh failed", t);
@@ -2756,7 +2781,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
                 final float[] pose = spatialPose();
                 if (pose != null) {
                     eyes = Manga3DSpatial.buildEyes(page, depth, w, h, pose,
-                            strength, convergence);
+                            strength, convergence, spatialRefZ(index, pose));
                 }
             }
             if (eyes == null) {

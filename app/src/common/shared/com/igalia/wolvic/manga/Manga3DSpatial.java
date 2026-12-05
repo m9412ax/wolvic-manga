@@ -40,9 +40,6 @@ public final class Manga3DSpatial {
     /** Average interpupillary distance, metres. */
     private static final float IPD = 0.063f;
 
-    /** Calibration eye distance from the panel, in panel widths. */
-    private static final float REF_Z = 1.6f;
-
     /** Panel widths of depth per unit of near value. */
     private static final float Z_RANGE = 0.30f;
 
@@ -62,7 +59,8 @@ public final class Manga3DSpatial {
      */
     public static Bitmap[] buildEyes(Bitmap source, Manga3DDepth.Depth depth,
                                      int outW, int outH, float[] pose,
-                                     float strength, float convergence) {
+                                     float strength, float convergence,
+                                     float refZ) {
         if (source == null || source.isRecycled() || depth == null || pose == null
                 || pose.length < 13 || outW < 16 || outH < 16) {
             return null;
@@ -91,10 +89,17 @@ public final class Manga3DSpatial {
         }
 
         // Eyes in panel widths, in the panel's frame (x right, y up, z out).
+        //
+        // Which way the panel faces is not something the pose states, but the
+        // head's forward axis answers it: the viewer looks at the panel, so a
+        // forward pointing along +z means the panel's normal is -z and the eye
+        // distance has to be flipped with it. Getting this wrong projects the
+        // page from behind and collapses it.
         final float inv = 1f / panelW;
+        final float facing = pose[11] > 0f ? -1f : 1f;
         final float hx = pose[0] * inv;
         final float hy = pose[1] * inv;
-        final float hz = pose[2] * inv;
+        final float hz = pose[2] * inv * facing;
         float rx = pose[3];
         float ry = pose[4];
         float rz = pose[5];
@@ -115,19 +120,21 @@ public final class Manga3DSpatial {
         Bitmap right = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
         final int[] out = new int[outW * outH];
         compose(out, pixels, near, outW, outH, hx - rx * half, hy - ry * half,
-                hz - rz * half, gain, convergence);
+                hz - rz * half, gain, convergence, refZ);
         left.setPixels(out, 0, outW, 0, 0, outW, outH);
         compose(out, pixels, near, outW, outH, hx + rx * half, hy + ry * half,
-                hz + rz * half, gain, convergence);
+                hz + rz * half, gain, convergence, refZ);
         right.setPixels(out, 0, outW, 0, 0, outW, outH);
 
         Log.i(TAG, "spatial " + outW + "x" + outH + " eyeZ=" + hz
-                + " gain=" + gain + " in " + (System.currentTimeMillis() - start) + " ms");
+                + " refZ=" + refZ + " gain=" + gain
+                + " in " + (System.currentTimeMillis() - start) + " ms");
         return new Bitmap[]{left, right};
     }
 
     private static void compose(int[] dst, int[] pixels, float[] near, int w, int h,
-                                float ex, float ey, float ez, float gain, float conv) {
+                                float ex, float ey, float ez, float gain, float conv,
+                                float refZ) {
         final float invW = 1f / Math.max(1, w - 1);
         final float invH = 1f / Math.max(1, h - 1);
         final float zScale = Z_RANGE * gain;
@@ -145,7 +152,7 @@ public final class Manga3DSpatial {
                     if (z > eyeZ - 0.05f) {
                         z = eyeZ - 0.05f;
                     }
-                    final float k1 = Math.max(0.2f, 1f - z / REF_Z);
+                    final float k1 = Math.max(0.2f, 1f - z / refZ);
                     final float f = (eyeZ - z) / eyeZ;
                     final float sx = ex + (qx - ex) * f;
                     final float sy = ey + (qy - ey) * f;

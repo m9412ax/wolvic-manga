@@ -586,7 +586,13 @@ public final class Manga3DCutout {
                 final int x1 = Math.min(sw - 1, x0 + 1);
                 final float q = (qq[r0 + x0] * (1 - tx) + qq[r0 + x1] * tx) * (1 - ty)
                         + (qq[r1 + x0] * (1 - tx) + qq[r1 + x1] * tx) * ty;
-                float t = (q - 0.32f) / 0.28f;
+                // The ramp sits low on purpose. A network matte answers about
+                // 0.3-0.5 over a finger or a hair strand, and a ramp centred on
+                // half turned those into a translucent smear over the fill -
+                // the blurry hands. The reference's own cut is hard: the
+                // subject is opaque and the edge is one clean line, so the
+                // ramp only has to hide the stair-step, not to feather.
+                float t = (q - 0.10f) / 0.22f;
                 if (t < 0f) {
                     t = 0f;
                 } else if (t > 1f) {
