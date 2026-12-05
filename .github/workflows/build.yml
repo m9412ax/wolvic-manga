@@ -107,6 +107,31 @@ jobs:
           test -s "$DEST/dav2s.onnx"
           ls -la "$DEST"
 
+      # The 3D cut-out needs a portrait matte. Depth alone cannot separate a
+      # character from the background when both are near (a figure on snow, a
+      # wall behind a face), which is why the first version cut out a rectangle
+      # of foreground instead of a silhouette. Robust Video Matting is the
+      # network the reference player uses for this; the ONNX release is the
+      # same weights. Optional: without the file the reader falls back to the
+      # depth mask, so a download failure must not fail the build.
+      - name: Fetch 2D→3D portrait matte model
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          DEST=app/src/main/assets/manga3d
+          mkdir -p "$DEST"
+          if [ -s "$DEST/rvm.onnx" ]; then
+            echo "Matte model already present, keeping it."
+            exit 0
+          fi
+          URL="https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx"
+          echo "Trying $URL"
+          curl -fL --retry 3 --retry-delay 4 --connect-timeout 20 -m 900 "$URL" -o "$DEST/rvm.onnx"
+          SIZE=$(stat -c%s "$DEST/rvm.onnx")
+          echo "rvm.onnx = $SIZE bytes"
+          test "$SIZE" -gt 10000000
+          ls -la "$DEST"
+
       - name: Build ${{ inputs.flavour }} Flavour
         run: ./gradlew ${{ inputs.flavour }}
 

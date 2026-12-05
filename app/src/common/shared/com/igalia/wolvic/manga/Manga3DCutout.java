@@ -5,6 +5,7 @@
 
 package com.igalia.wolvic.manga;
 
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.util.Log;
 
@@ -76,7 +77,7 @@ public final class Manga3DCutout {
      * @param maskOut     optional file to receive the mask (diagnostics)
      * @return {left, right}, or {@code null} when the page cannot be cut
      */
-    public static Bitmap[] buildEyes(Bitmap source, Manga3DDepth.Depth depth,
+    public static Bitmap[] buildEyes(Context context, Bitmap source, Manga3DDepth.Depth depth,
                                      int outW, int outH,
                                      float strength, float convergence,
                                      File maskOut) {
@@ -138,39 +139,73 @@ public final class Manga3DCutout {
         }
         final float bgLevel = count > 0 ? (float) (sum / count) : peak / (float) bins;
 
-        // --- threshold ------------------------------------------------------
-        // Start a fixed margin above the background plane, then nudge it until
-        // the subject covers a believable part of the page. A page that is
-        // nearly all one plane simply cannot be cut, and the caller falls back.
-        float threshold = bgLevel + MASK_MARGIN;
-        byte[] mask = new byte[n];
-        for (int attempt = 0; attempt < 4; attempt++) {
-            int covered = fillMask(dep, mask, threshold);
-            final float fraction = covered / (float) n;
-            if (fraction < 0.02f) {
-                threshold -= 0.045f;
-            } else if (fraction > 0.86f) {
-                threshold += 0.05f;
-            } else {
-                break;
+        // --- the matte ------------------------------------------------------
+        // RVM first. Depth cannot tell a person from the snow they stand on, so
+        // the threshold selected the whole lower half of the frame and the
+        // "cut-out" was a rectangle of foreground rather than a silhouette -
+        // hair, fingers and a weapon held sideways were all lost. RVM predicts
+        // alpha from the image, which is what the reference player runs for
+        // this. The depth threshold stays as the fallback for a page where the
+        // network is unavailable or finds no subject.
+        byte[] alpha = context == null ? null
+                : Manga3DMatte.estimate(context, source, outW, outH);
+        byte[] mask = null;
+        boolean matteBased = false;
+        if (alpha != null) {
+            mask = new byte[n];
+            int covered = 0;
+            for (int i = 0; i < n; i++) {
+                if ((alpha[i] & 0xFF) > 127) {
+                    mask[i] = 1;
+                    covered++;
+                }
             }
-            if (attempt == 3) {
-                Log.i(TAG, "cutout: no usable subject, fraction=" + fraction);
+            if (covered < 0.02f * n || covered > 0.92f * n) {
+                Log.i(TAG, "cutout: matte covers " + covered + "/" + n + ", using depth mask");
+                alpha = null;
+                mask = null;
+            } else {
+                matteBased = true;
+            }
+        }
+        if (alpha == null) {
+            // --- threshold --------------------------------------------------
+            // Start a fixed margin above the background plane, then nudge it
+            // until the subject covers a believable part of the page. A page
+            // that is nearly all one plane simply cannot be cut, and the caller
+            // falls back to the warp.
+            float threshold = bgLevel + MASK_MARGIN;
+            mask = new byte[n];
+            for (int attempt = 0; attempt < 4; attempt++) {
+                int covered = fillMask(dep, mask, threshold);
+                final float fraction = covered / (float) n;
+                if (fraction < 0.02f) {
+                    threshold -= 0.045f;
+                } else if (fraction > 0.86f) {
+                    threshold += 0.05f;
+                } else {
+                    break;
+                }
+                if (attempt == 3) {
+                    Log.i(TAG, "cutout: no usable subject, fraction=" + fraction);
+                    return null;
+                }
+            }
+            mask = cleanMask(mask, outW, outH);
+            if (mask == null) {
                 return null;
             }
+            // Grow the silhouette by two pixels before matting. The depth map
+            // cannot resolve a hair strand or a finger that is a few pixels
+            // wide, so a strict threshold would simply leave them out of the
+            // cut-out; grown, they are inside the mask and the guided filter
+            // pulls the boundary back onto the drawn edge using the artwork's
+            // own colours.
+            mask = dilate(mask, outW, outH, 2);
+            alpha = buildAlpha(mask, pixels, outW, outH);
         }
-        mask = cleanMask(mask, outW, outH);
-        if (mask == null) {
-            return null;
-        }
-        // Grow the silhouette by two pixels before matting. The depth map
-        // cannot resolve a hair strand or a finger that is a few pixels wide,
-        // so a strict threshold would simply leave them out of the cut-out;
-        // grown, they are inside the mask and the guided filter pulls the
-        // boundary back onto the drawn edge using the artwork's own colours.
-        mask = dilate(mask, outW, outH, 2);
         if (maskOut != null) {
-            dumpMask(mask, outW, outH, maskOut);
+            dumpMask(alpha, outW, outH, maskOut);
         }
 
         // Subject depth, used for the layer's own parallax.
@@ -187,15 +222,16 @@ public final class Manga3DCutout {
         }
         final float subjectLevel = subjectSum / subjectCount;
         // Two planes that are almost at the same depth have nothing to float:
-        // a cut-out would just slice the artwork. Warp it instead.
-        if (subjectLevel - bgLevel < 0.10f) {
+        // a cut-out would just slice the artwork. That reasoning only applies
+        // to a depth-derived mask - a real matte already knows where the
+        // subject is, so it keeps its own silhouette even on a flat backdrop.
+        if (!matteBased && subjectLevel - bgLevel < 0.10f) {
             Log.i(TAG, "cutout: planes too close (" + bgLevel + " -> "
                     + subjectLevel + "), using warp");
             return null;
         }
 
         // --- layers ---------------------------------------------------------
-        final byte[] alpha = buildAlpha(mask, pixels, outW, outH);
         final int[] background = inpaint(pixels, mask, outW, outH);
 
         // Two depth fields, one per layer. The subject's gradient is lifted
@@ -230,6 +266,7 @@ public final class Manga3DCutout {
 
         Log.i(TAG, "cutout " + outW + "x" + outH + " subject=" + subjectCount
                 + " px level=" + subjectLevel + " bg=" + bgLevel
+                + " matte=" + (matteBased ? "rvm" : "depth")
                 + " lift=" + SUBJECT_LIFT
                 + " in " + (System.currentTimeMillis() - start) + " ms");
         return new Bitmap[]{left, right};
@@ -654,6 +691,14 @@ public final class Manga3DCutout {
                 final int a0 = alpha[row + sFgI] & 0xFF;
                 final int a1 = sFgI + 1 < outW ? alpha[row + sFgI + 1] & 0xFF : a0;
                 final float av = (a0 + (a1 - a0) * aT) / 255f;
+                // Inside the silhouette with less than half a pixel of
+                // parallax the source texel is handed over as is: a page's
+                // line art and lettering keep their exact pixels, which is what
+                // the reference's text-protection regions achieve analytically.
+                if (av >= 0.996f && Math.abs(sFgCol - x) < 0.5f) {
+                    out[row + x] = pixels[row + x];
+                    continue;
+                }
                 final int fg = Manga3DConverter.sampleRow(pixels, row, outW, sFgCol);
                 out[row + x] = av <= 0.004f ? bg
                         : (av >= 0.996f ? fg : lerpColor(bg, fg, av));

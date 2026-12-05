@@ -461,6 +461,17 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
 
     private void initialize() {
         mSettings = MangaSettings.get(getContext());
+        // The settings page only stores the value (see MangaSettings.put).
+        // Without this hook a mode switch there did nothing to a page already
+        // on screen, so "3D static" and "spatial" looked identical until the
+        // reader was reopened.
+        MangaSettings.setChangeListener(key -> {
+            if (MangaSettings.READER_3D_ENABLED.equals(key)
+                    || MangaSettings.READER_3D_MODE.equals(key)
+                    || MangaSettings.READER_3D_STRENGTH.equals(key)) {
+                on3dPrefsChanged();
+            }
+        });
         // Parallel decode threads for the preload window are user-tunable.
         // More threads = flipped-to pages are already decoded (less black
         // screen) at the cost of more memory; 1 = serial / lowest memory.
@@ -2617,7 +2628,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             }
             Bitmap[] eyes = null;
             if (layered) {
-                eyes = Manga3DCutout.buildEyes(page, depth, w, h,
+                eyes = Manga3DCutout.buildEyes(getContext(), page, depth, w, h,
                         strength, convergence, maskDumpFile(index));
             }
             if (eyes == null) {

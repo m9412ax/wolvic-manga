@@ -335,14 +335,17 @@ public final class MangaSettings {
 
     public void put(String key, boolean value) {
         prefs().edit().putBoolean(key, value).apply();
+        notifyChanged(key);
     }
 
     public void put(String key, int value) {
         prefs().edit().putInt(key, value).apply();
+        notifyChanged(key);
     }
 
     public void put(String key, String value) {
         prefs().edit().putString(key, value == null ? "" : value).apply();
+        notifyChanged(key);
     }
 
     public float getFloat(String key, float fallback) {
@@ -351,10 +354,40 @@ public final class MangaSettings {
 
     public void put(String key, float value) {
         prefs().edit().putFloat(key, value).apply();
+        notifyChanged(key);
     }
 
     public void put(String key, long value) {
         prefs().edit().putLong(key, value).apply();
+        notifyChanged(key);
+    }
+
+    /**
+     * Receives every preference write.
+     *
+     * <p>The settings page only stores a value; without this the reader would
+     * keep converting with the mode and strength it read when it opened, so
+     * switching between "3D static" and "spatial" in the settings page changed
+     * nothing on screen until the reader was closed and reopened - which is
+     * exactly how it looked: two modes, no difference.
+     */
+    public interface ChangeListener {
+        void onMangaSettingChanged(String key);
+    }
+
+    private static java.lang.ref.WeakReference<ChangeListener> sListener;
+
+    public static void setChangeListener(ChangeListener aListener) {
+        sListener = aListener == null ? null
+                : new java.lang.ref.WeakReference<>(aListener);
+    }
+
+    private static void notifyChanged(String key) {
+        final java.lang.ref.WeakReference<ChangeListener> ref = sListener;
+        final ChangeListener listener = ref == null ? null : ref.get();
+        if (listener != null) {
+            listener.onMangaSettingChanged(key);
+        }
     }
 
     // ------------------------------------------------------------ defaults

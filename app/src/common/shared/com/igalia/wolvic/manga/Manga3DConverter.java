@@ -178,7 +178,20 @@ public final class Manga3DConverter {
                 if (mag > peak) {
                     peak = mag;
                 }
-                dst[row + x] = sampleRow(pixels, row, outW, p * (outW - 1));
+                final float col = p * (outW - 1);
+                // Less than half a pixel of parallax: hand over the original
+                // texel untouched. Anything on the screen plane - the paper,
+                // lettering, panel borders - then keeps its exact pixels
+                // instead of passing through a bilinear tap, which is the
+                // difference between "3D text" and "3D text that looks soft".
+                // The reference gets the same result analytically by pinning
+                // whole text regions to the convergence depth; here it costs
+                // one comparison.
+                if (Math.abs(col - x) < 0.5f) {
+                    dst[row + x] = pixels[row + x];
+                } else {
+                    dst[row + x] = sampleRow(pixels, row, outW, col);
+                }
             }
         }
         if (stats != null && stats.length > 0) {
