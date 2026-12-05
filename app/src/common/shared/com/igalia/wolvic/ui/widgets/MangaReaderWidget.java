@@ -210,6 +210,9 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     /** Depth that sits exactly on the screen plane. */
     private float m3dConvergence = Manga3DConverter.CONVERGENCE;
 
+    /** The reference player's "system normal sharpening" preset. */
+    private static final float STEREO_SHARPNESS = 0.2f;
+
     /** Head pose the spatial pair on screen was built for; null when idle. */
     private float[] m3dPose;
     /** Calibration eye distance (panel widths) the spatial surface was built
@@ -763,8 +766,13 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         } else {
             aPlacement.height = (int) (windowHeight * 0.82f) + mBorderWidth * 2;
         }
+        // 0.73 rather than the 0.60 this started at: measured from screenshots
+        // taken from the same headset at the same distance, the reference
+        // player's panel covers 767 px of the eye buffer where this covered
+        // 629. The panel is the whole budget for detail - a page rendered into
+        // fewer pixels is softer whatever the texture holds.
         aPlacement.worldWidth = WidgetPlacement.floatDimension(context, R.dimen.window_world_width)
-                * (float) windowWidth / (float) SettingsStore.WINDOW_WIDTH_DEFAULT * 0.60f;
+                * (float) windowWidth / (float) SettingsStore.WINDOW_WIDTH_DEFAULT * 0.73f;
         // Anchor the reader by its BOTTOM so it always sits a fixed gap above the
         // control bar (tray_world_y), instead of being vertically centered (which
         // pushed the bottom of the tall image below the tray and got it covered).
@@ -2826,6 +2834,12 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private void apply3dForCurrent(int index, Bitmap[] eyes) {
         if (eyes == null || mDestroyed || index != mIndex || !stereoCapable()) {
             return;
+        }
+        // Local contrast on the finished pair, as the reference player does in
+        // its photo shader. The reprojection resamples and the panel is sampled
+        // again by the compositor; neither is undone anywhere else.
+        for (Bitmap eye : eyes) {
+            Manga3DConverter.sharpen(eye, STEREO_SHARPNESS);
         }
         m3dEyes = eyes;
         mStereoDraw = true;
@@ -5236,7 +5250,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         float previousY = p.translationY;
         float previousZ = p.translationZ;
         p.worldWidth = WidgetPlacement.floatDimension(context, R.dimen.window_world_width)
-                * (float) windowWidth / (float) SettingsStore.WINDOW_WIDTH_DEFAULT * 0.60f;
+                * (float) windowWidth / (float) SettingsStore.WINDOW_WIDTH_DEFAULT * 0.73f;
         int netWidth = (int) (windowWidth * 0.78f);
         p.width = netWidth + mBorderWidth * 2;
         p.height = canvasHeight(netWidth, windowHeight, 1.0f);

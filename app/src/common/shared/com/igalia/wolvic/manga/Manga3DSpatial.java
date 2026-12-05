@@ -188,7 +188,7 @@ public final class Manga3DSpatial {
             // One vertical target per source row, from its middle column.
             final float zc = clampZ((near[srcRow + (w >> 1)] - conv) * zScale, eyeZ);
             final float k1c = Math.max(0.2f, 1f - zc / refZ);
-            final float fc = (eyeZ - zc) / eyeZ;
+            final float fc = eyeZ / (eyeZ - zc);
             final int oy = Math.round((0.5f - (ey + (qy * k1c - ey) * fc)) * (h - 1));
             if (oy < 0 || oy >= h) {
                 continue;
@@ -196,7 +196,7 @@ public final class Manga3DSpatial {
             for (int sx = 0; sx < w; sx++) {
                 final float z = clampZ((near[srcRow + sx] - conv) * zScale, eyeZ);
                 final float k1 = Math.max(0.2f, 1f - z / refZ);
-                final float f = (eyeZ - z) / eyeZ;
+                final float f = eyeZ / (eyeZ - z);
                 final float qx = sx * invW - 0.5f;
                 ox[sx] = (ex + (qx * k1 - ex) * f + 0.5f) * (w - 1);
                 zz[sx] = z;

@@ -304,6 +304,75 @@ public final class Manga3DConverter {
 
     /** 0 at the page border, 1 inside: the parallax is eased to the screen
      *  plane so the edge of the page is continuous (see EDGE_EASE). */
+    /**
+     * Local contrast, the reference player's {@code sharpen_rgb}.
+     *
+     * <p>It is applied to the finished eye image, after the reprojection, which
+     * is where the reference applies it too. Three reasons it is here and not
+     * somewhere earlier: the reprojection resamples, the layer is composited
+     * once more by the panel, and the panel is then sampled again by the
+     * compositor - each of those softens, and none of them is undone by
+     * anything else in the pipeline.
+     *
+     * <p>Verbatim from the reference: the detail term is clamped to +/-0.04
+     * before it is added, and the result is clamped to the range of the five
+     * samples, so the filter cannot ring or brighten an edge into a halo. Its
+     * two presets are 0.2 and 0.6.
+     *
+     * @param strength 0 disables; the reference's presets are 0.2 and 0.6
+     */
+    public static void sharpen(Bitmap image, float strength) {
+        if (image == null || image.isRecycled() || strength <= 0f) {
+            return;
+        }
+        final int w = image.getWidth();
+        final int h = image.getHeight();
+        if (w < 3 || h < 3) {
+            return;
+        }
+        final int[] px = new int[w * h];
+        image.getPixels(px, 0, w, 0, 0, w, h);
+        final int[] out = px.clone();
+        final float cap = 0.04f * 255f;
+        for (int y = 1; y < h - 1; y++) {
+            final int row = y * w;
+            for (int x = 1; x < w - 1; x++) {
+                final int i = row + x;
+                final int c = px[i];
+                final int n = px[i - w];
+                final int s = px[i + w];
+                final int e = px[i + 1];
+                final int wv = px[i - 1];
+                int r = sharpenChannel(c >> 16, n >> 16, s >> 16, e >> 16, wv >> 16,
+                        strength, cap);
+                int g = sharpenChannel(c >> 8, n >> 8, s >> 8, e >> 8, wv >> 8,
+                        strength, cap);
+                int b = sharpenChannel(c, n, s, e, wv, strength, cap);
+                out[i] = (c & 0xFF000000) | (r << 16) | (g << 8) | b;
+            }
+        }
+        image.setPixels(out, 0, w, 0, 0, w, h);
+    }
+
+    private static int sharpenChannel(int c, int n, int s, int e, int wv,
+                                      float strength, float cap) {
+        final int lo = Math.min(c, Math.min(Math.min(n, s), Math.min(e, wv)));
+        final int hi = Math.max(c, Math.max(Math.max(n, s), Math.max(e, wv)));
+        float d = (c - (n + s + e + wv) * 0.25f) * strength;
+        if (d > cap) {
+            d = cap;
+        } else if (d < -cap) {
+            d = -cap;
+        }
+        int v = (int) (c + d + 0.5f);
+        if (v < lo) {
+            v = lo;
+        } else if (v > hi) {
+            v = hi;
+        }
+        return v & 0xFF;
+    }
+
     static float edgeEase(float u) {
         float e = Math.min(u / EDGE_EASE, (1f - u) / EDGE_EASE);
         if (e > 1f) {
