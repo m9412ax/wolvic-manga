@@ -230,30 +230,14 @@ public final class Manga3DCutout {
         }
 
         // --- layers ---------------------------------------------------------
-        // The subject keeps its own depth, lifted, so it has volume and stands
-        // forward. The fill behind it gets ONE depth, so that layer can only
-        // translate: every column of it moves by the same amount.
-        //
-        // That difference is deliberate. An earlier version fed the fill the
-        // real depth map, which stretched it pixel by pixel wherever the scenery
-        // had a gradient - the snow slope, a wall in perspective - and that is
-        // the "edges distorted" the reader saw, together with a second field
-        // disagreeing with the subject's at the matte. A constant depth cannot
-        // stretch by construction.
-        final float[] nearFg = new float[n];
-        for (int i = 0; i < n; i++) {
-            final float a = (alpha[i] & 0xFF) / 255f;
-            final float lifted = Math.min(1f, dep[i] + SUBJECT_LIFT);
-            // Cross over the matte's feather: at the rim the two fields have to
-            // meet, or the fill carries the subject's depth for a pixel and the
-            // silhouette rocks between the layers.
-            nearFg[i] = a > 0f ? lifted * a + dep[i] * (1f - a) : dep[i];
-        }
-        // A depth backbone quantises to patches; a patch edge inside the
-        // silhouette is a ripple in its parallax. Two binomial passes move the
-        // contour by well under a pixel and remove the ripple.
-        final float[] subjectDepth = blur3(blur3(nearFg, outW, outH, 1), outW, outH, 1);
-        // The fill has to clear the matte's feather, not just its core. A rim
+        // Both layers are solved from the same near map: the subject from its
+        // own field, the fill from the same field with the hole's depth
+        // interpolated across it. There is no artificial lift and no flattened
+        // background - that was what made this mode a different effect from the
+        // reference's, which only ever reshapes one depth map. What separates
+        // the subject here is its own depth, and the layered fill behind it.
+        final float[] subjectDepth = blur3(blur3(dep, outW, outH, 1), outW, outH, 1);
+        // The hole has to clear the matte's feather, not just its core: a rim
         // pixel with partial alpha keeps the subject's own colour in the
         // background layer, and since that layer sits at a different parallax
         // the rim then shows up twice - a ghost of the contour right beside the
@@ -261,26 +245,22 @@ public final class Manga3DCutout {
         // covered by the subject in both eyes except at the very edge.
         final byte[] fillHole = dilate(mask, outW, outH, 3);
         final int[] background = inpaint(pixels, fillHole, outW, outH);
+        final float[] fillDepth = blur3(inpaintDepth(dep, fillHole, outW, outH),
+                outW, outH, 1);
 
-        // The fill sits exactly on the convergence plane, so its own parallax
-        // is zero: the scenery does not move at all. Only the subject does.
-        // That is what makes this mode read as a print with something lifted
-        // out of it, and it also keeps the page's line art and lettering
-        // pixel-identical between the eyes wherever the subject is not.
         Bitmap left = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
         Bitmap right = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
         final int[] out = new int[n];
-        composeLayers(out, pixels, background, subjectDepth, alpha, outW, outH, 0,
-                strength, convergence, convergence);
+        composeLayers(out, pixels, background, subjectDepth, fillDepth, alpha,
+                outW, outH, 0, strength, convergence);
         left.setPixels(out, 0, outW, 0, 0, outW, outH);
-        composeLayers(out, pixels, background, subjectDepth, alpha, outW, outH, 1,
-                strength, convergence, convergence);
+        composeLayers(out, pixels, background, subjectDepth, fillDepth, alpha,
+                outW, outH, 1, strength, convergence);
         right.setPixels(out, 0, outW, 0, 0, outW, outH);
 
         Log.i(TAG, "cutout " + outW + "x" + outH + " subject=" + subjectCount
                 + " px level=" + subjectLevel + " bg=" + bgLevel
                 + " matte=" + (matteBased ? "rvm" : "depth")
-                + " lift=" + SUBJECT_LIFT
                 + " in " + (System.currentTimeMillis() - start) + " ms");
         return new Bitmap[]{left, right};
     }
@@ -699,6 +679,49 @@ public final class Manga3DCutout {
         return out;
     }
 
+    /**
+     * The fill's depth: the page's own near map with the hole interpolated
+     * across each row, exactly like the colours.
+     *
+     * <p>Without this the fill behind the subject would carry the subject's
+     * depth, so the strip uncovered by the subject's parallax would move with
+     * the subject instead of staying put with the scenery.
+     */
+    private static float[] inpaintDepth(float[] dep, byte[] hole, int w, int h) {
+        final float[] out = new float[dep.length];
+        System.arraycopy(dep, 0, out, 0, dep.length);
+        for (int y = 0; y < h; y++) {
+            final int row = y * w;
+            int x = 0;
+            while (x < w) {
+                if (hole[row + x] == 0) {
+                    x++;
+                    continue;
+                }
+                final int x0 = x;
+                while (x < w && hole[row + x] != 0) {
+                    x++;
+                }
+                final int x1 = x - 1;
+                final boolean hasL = x0 > 0;
+                final boolean hasR = x1 < w - 1;
+                final float vL = hasL ? out[row + x0 - 1] : 0f;
+                final float vR = hasR ? out[row + x1 + 1] : 0f;
+                final int span = x1 - x0 + 2;
+                for (int i = x0; i <= x1; i++) {
+                    if (hasL && hasR) {
+                        out[row + i] = vL + (vR - vL) * ((i - x0 + 1) / (float) span);
+                    } else if (hasL) {
+                        out[row + i] = vL;
+                    } else if (hasR) {
+                        out[row + i] = vR;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
     /** Averages each hole pixel with its four neighbours, {@code passes} times. */
     private static void smoothHole(int[] c, byte[] hole, int w, int h, int passes) {
         final int[] tmp = new int[c.length];
@@ -737,24 +760,27 @@ public final class Manga3DCutout {
      * whatever lies beside it.
      */
     private static void composeLayers(int[] out, int[] pixels, int[] background,
-                                      float[] nearFg, byte[] alpha,
+                                      float[] nearFg, float[] nearBg, byte[] alpha,
                                       int outW, int outH, int eye,
-                                      float strength, float convergence,
-                                      float bgDepth) {
+                                      float strength, float convergence) {
         final float side = eye == 0 ? 1f : -1f;
         final float invW = 1f / Math.max(1, outW - 1);
         final float[] fgRow = new float[outW];
+        final float[] bgRow = new float[outW];
 
         for (int y = 0; y < outH; y++) {
             final int row = y * outW;
             System.arraycopy(nearFg, row, fgRow, 0, outW);
+            System.arraycopy(nearBg, row, bgRow, 0, outW);
             for (int x = 0; x < outW; x++) {
                 final float u = x * invW;
                 final float k = strength * Manga3DConverter.edgeEase(u);
 
                 final float sFg = Manga3DConverter.solve(fgRow, outW, u, side, k, convergence);
-                // One depth for the fill: shift, no solve, no stretch.
-                final float sBg = u - side * (bgDepth - convergence) * k;
+                // The fill is solved from its own field - the page's depth with
+                // the hole interpolated - so the scenery behind the subject
+                // keeps its shape instead of sliding as one block.
+                final float sBg = Manga3DConverter.solve(bgRow, outW, u, side, k, convergence);
                 final int bg = Manga3DConverter.sampleRow(background, row, outW,
                         sBg * (outW - 1));
 

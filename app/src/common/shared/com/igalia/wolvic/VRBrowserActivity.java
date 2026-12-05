@@ -3048,6 +3048,38 @@ public class VRBrowserActivity extends PlatformActivity implements WidgetManager
     private native void removeWidgetNative(int aHandle);
     private native void recreateWidgetSurfaceNative(int aHandle);
     private native void setWidgetStereoNative(int aHandle, boolean aStereo);
+    private native float[] getHeadPoseNative();
+    private native float[] getHeadPoseInWidgetNative(int aHandle);
+
+    /**
+     * Head pose in world space: position, then the head's right, up and forward
+     * axes. {@code null} when the native side cannot answer.
+     *
+     * <p>Widgets that reproject their content from the real eye positions (the
+     * reader's spatial 3D mode) poll this; it is the one piece of view state
+     * Java has no other way to reach.
+     */
+    @Nullable
+    public float[] getHeadPose() {
+        try {
+            return getHeadPoseNative();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * Head pose in a widget's own frame (x right, y up, z out of the panel),
+     * metres, with the widget's world width appended: 13 floats.
+     */
+    @Nullable
+    public float[] getHeadPoseInWidget(int aHandle) {
+        try {
+            return getHeadPoseInWidgetNative(aHandle);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
     private native void startWidgetResizeNative(int aHandle, float maxWidth, float maxHeight, float minWidth, float minHeight);
     private native void finishWidgetResizeNative(int aHandle);
     private native void startWidgetMoveNative(int aHandle, int aMoveBehaviour);

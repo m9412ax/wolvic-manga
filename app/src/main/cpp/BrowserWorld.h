@@ -99,6 +99,13 @@ protected:
   void TickImmersive();
   void TickSplashAnimation();
   void TickWebXRInterstitial();
+  // Head pose in world space, for widgets that render view-dependent content
+  // (the reader's spatial 3D mode reprojects the page from the real eyes).
+  vrb::Matrix GetHeadTransform() const;
+  // Head pose in a widget's own frame (x right, y up, z out of the panel),
+  // metres, with the widget's world width appended: 13 floats. False when the
+  // widget or the device is not there.
+  bool GetHeadPoseInWidget(int32_t aHandle, float* aOut) const;
   void DrawWorld(device::Eye aEye);
   void DrawImmersive(device::Eye aEye);
   void DrawWebXRInterstitial(device::Eye aEye);

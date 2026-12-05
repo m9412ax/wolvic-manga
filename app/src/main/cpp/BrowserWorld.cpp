@@ -2076,6 +2076,35 @@ BrowserWorld::TickWebXRInterstitial() {
   };
 }
 
+vrb::Matrix
+BrowserWorld::GetHeadTransform() const {
+  if (!m.device) {
+    return vrb::Matrix::Identity();
+  }
+  return m.device->GetHeadTransform();
+}
+
+bool
+BrowserWorld::GetHeadPoseInWidget(int32_t aHandle, float* aOut) const {
+  WidgetPtr widget = m.GetWidget(aHandle);
+  if (!widget || !m.device) {
+    return false;
+  }
+  const vrb::Matrix toLocal = widget->GetTransform().Inverse();
+  const vrb::Matrix head = toLocal.Multiply(m.device->GetHeadTransform());
+  const vrb::Vector position = head.MultiplyPosition(vrb::Vector(0.0f, 0.0f, 0.0f));
+  const vrb::Vector right = head.MultiplyDirection(vrb::Vector(1.0f, 0.0f, 0.0f));
+  const vrb::Vector up = head.MultiplyDirection(vrb::Vector(0.0f, 1.0f, 0.0f));
+  const vrb::Vector forward = head.MultiplyDirection(vrb::Vector(0.0f, 0.0f, -1.0f));
+  aOut[0] = position.x(); aOut[1] = position.y(); aOut[2] = position.z();
+  aOut[3] = right.x();    aOut[4] = right.y();    aOut[5] = right.z();
+  aOut[6] = up.x();       aOut[7] = up.y();       aOut[8] = up.z();
+  aOut[9] = forward.x();  aOut[10] = forward.y(); aOut[11] = forward.z();
+  VRLayerSurfacePtr layer = widget->GetLayer();
+  aOut[12] = layer ? layer->GetWorldWidth() : 0.0f;
+  return true;
+}
+
 void
 BrowserWorld::DrawWebXRInterstitial(crow::device::Eye aEye) {
   ASSERT(m.device->ShouldRender());
@@ -2228,6 +2257,44 @@ JNI_METHOD(void, recreateWidgetSurfaceNative)
 JNI_METHOD(void, setWidgetStereoNative)
 (JNIEnv*, jobject, jint aHandle, jboolean aStereo) {
   crow::BrowserWorld::Instance().SetWidgetStereo(aHandle, aStereo == JNI_TRUE);
+}
+
+// Head pose as 12 floats: position, then the right, up and forward axes of the
+// head in world space. Widgets that reproject content from the real eyes read
+// it every frame; it is the only piece of view state Java cannot compute.
+JNI_METHOD(jfloatArray, getHeadPoseNative)
+(JNIEnv* aEnv, jobject) {
+  const vrb::Matrix head = crow::BrowserWorld::Instance().GetHeadTransform();
+  const vrb::Vector position = head.MultiplyPosition(vrb::Vector(0.0f, 0.0f, 0.0f));
+  const vrb::Vector right = head.MultiplyDirection(vrb::Vector(1.0f, 0.0f, 0.0f));
+  const vrb::Vector up = head.MultiplyDirection(vrb::Vector(0.0f, 1.0f, 0.0f));
+  const vrb::Vector forward = head.MultiplyDirection(vrb::Vector(0.0f, 0.0f, -1.0f));
+  const float values[12] = {
+      position.x(), position.y(), position.z(),
+      right.x(), right.y(), right.z(),
+      up.x(), up.y(), up.z(),
+      forward.x(), forward.y(), forward.z(),
+  };
+  jfloatArray result = aEnv->NewFloatArray(12);
+  if (result) {
+    aEnv->SetFloatArrayRegion(result, 0, 12, values);
+  }
+  return result;
+}
+
+// Head pose in a widget's own frame plus that widget's world width: 13 floats,
+// or null when the widget is gone.
+JNI_METHOD(jfloatArray, getHeadPoseInWidgetNative)
+(JNIEnv* aEnv, jobject, jint aHandle) {
+  float values[13] = {0.0f};
+  if (!crow::BrowserWorld::Instance().GetHeadPoseInWidget(aHandle, values)) {
+    return nullptr;
+  }
+  jfloatArray result = aEnv->NewFloatArray(13);
+  if (result) {
+    aEnv->SetFloatArrayRegion(result, 0, 13, values);
+  }
+  return result;
 }
 
 JNI_METHOD(void, startWidgetResizeNative)

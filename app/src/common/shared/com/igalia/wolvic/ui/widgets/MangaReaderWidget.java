@@ -51,6 +51,7 @@ import com.igalia.wolvic.manga.MangaChapterSession;
 import com.igalia.wolvic.manga.Manga3DConverter;
 import com.igalia.wolvic.manga.Manga3DCutout;
 import com.igalia.wolvic.manga.Manga3DDepth;
+import com.igalia.wolvic.manga.Manga3DSpatial;
 import com.igalia.wolvic.manga.MangaReadingState;
 import com.igalia.wolvic.manga.MangaSettings;
 import com.igalia.wolvic.manga.MangaImageDecoder;
@@ -208,6 +209,11 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
     private float m3dStrength;
     /** Depth that sits exactly on the screen plane. */
     private float m3dConvergence = Manga3DConverter.CONVERGENCE;
+
+    /** Head pose the spatial pair on screen was built for; null when idle. */
+    private float[] m3dPose;
+    private boolean m3dTracking;
+    private final Runnable m3dPoseTick = this::tickSpatialPose;
     /** Pages ahead converted in the background, independent from 2D preload. */
     private int m3dPreload;
     /** Per page {left, right} eye images, keyed by page index. */
@@ -2309,6 +2315,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
      * the converted pairs away and converts the page again.
      */
     public void on3dPrefsChanged() {
+        syncSpatialTracking();
         final boolean was = m3dEnabled;
         final int oldMode = m3dMode;
         final float oldStrength = m3dStrength;
@@ -2450,6 +2457,119 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
                 mSettings.integer(MangaSettings.READER_3D_STRENGTH));
         m3dPreload = Math.max(0, Math.min(3,
                 mSettings.integer(MangaSettings.READER_3D_PRELOAD)));
+    }
+
+    /** Head pose in this panel's own frame, or null when it cannot be read. */
+    private float[] spatialPose() {
+        android.content.Context context = getContext();
+        if (!(context instanceof VRBrowserActivity)) {
+            return null;
+        }
+        return ((VRBrowserActivity) context).getHeadPoseInWidget(getHandle());
+    }
+
+    /**
+     * Starts or stops the head-pose poll that keeps a spatial pair current.
+     *
+     * <p>Spatial stereo is a surface seen through the panel, so the picture
+     * depends on where the eyes are. Without this the mode would be a second
+     * baked pair and would read exactly like the static one.
+     */
+    private void syncSpatialTracking() {
+        final boolean want = m3dEnabled && m3dMode == MangaSettings.MODE_SPATIAL
+                && !isContinuous() && !mDestroyed;
+        if (want == m3dTracking) {
+            return;
+        }
+        m3dTracking = want;
+        mMainHandler.removeCallbacks(m3dPoseTick);
+        m3dPose = null;
+        if (want) {
+            mMainHandler.postDelayed(m3dPoseTick, 200);
+        }
+    }
+
+    private void tickSpatialPose() {
+        if (!m3dTracking || mDestroyed) {
+            return;
+        }
+        if (!m3dEnabled || m3dMode != MangaSettings.MODE_SPATIAL || isContinuous()
+                || mCurrent == null || mCurrent.isRecycled() || m3dExecutor == null) {
+            mMainHandler.postDelayed(m3dPoseTick, 250);
+            return;
+        }
+        final float[] pose = spatialPose();
+        if (pose != null) {
+            if (m3dPose == null) {
+                m3dPose = pose;
+            } else if (poseMoved(pose)) {
+                m3dPose = pose;
+                refreshSpatial(pose);
+            }
+        }
+        mMainHandler.postDelayed(m3dPoseTick, 140);
+    }
+
+    private boolean poseMoved(float[] pose) {
+        float dp = 0f;
+        for (int i = 0; i < 3; i++) {
+            final float d = pose[i] - m3dPose[i];
+            dp += d * d;
+        }
+        float df = 0f;
+        for (int i = 9; i < 12; i++) {
+            final float d = pose[i] - m3dPose[i];
+            df += d * d;
+        }
+        // 1.2 cm of head travel, or about 0.7 degrees of turn.
+        return Math.sqrt(dp) > 0.012f || Math.sqrt(df) > 0.012f;
+    }
+
+    /**
+     * Re-projects the page on screen for a new head pose.
+     *
+     * <p>Half resolution while the head is moving: the pair is rebuilt on the
+     * CPU and has to land inside the poll interval, and a moving picture hides
+     * the resolution far better than a stale one shows it.
+     */
+    private void refreshSpatial(float[] pose) {
+        final int index = mIndex;
+        final Bitmap page = mCurrent;
+        final int[] size = eyeSizeFor(page.getWidth(), page.getHeight(),
+                eyeScaleFor() * 0.5f);
+        final float strength = m3dStrength;
+        final float convergence = m3dConvergence;
+        final int token = m3dToken;
+        try {
+            m3dExecutor.execute(() -> {
+                Bitmap[] eyes = null;
+                try {
+                    Manga3DDepth.Depth depth;
+                    synchronized (m3dDepthCache) {
+                        depth = m3dDepthCache.get(index * 4 + Manga3DDepth.MODE_FAST);
+                    }
+                    if (depth != null) {
+                        eyes = Manga3DSpatial.buildEyes(page, depth, size[0], size[1],
+                                pose, strength, convergence);
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "spatial refresh failed", t);
+                }
+                final Bitmap[] pair = eyes;
+                if (pair == null) {
+                    return;
+                }
+                mMainHandler.post(() -> {
+                    if (mDestroyed || token != m3dToken || index != mIndex) {
+                        recycleEyes(pair);
+                        return;
+                    }
+                    apply3dForCurrent(index, pair);
+                });
+            });
+        } catch (Throwable ignored) {
+            // Pool shut down: the next page turn restarts everything.
+        }
     }
 
     /** 3D only applies to plain pages: video and the tiled canvas keep their
@@ -2630,6 +2750,14 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
             if (layered) {
                 eyes = Manga3DCutout.buildEyes(getContext(), page, depth, w, h,
                         strength, convergence, maskDumpFile(index));
+            } else {
+                // Spatial stereo needs the eyes; without a pose there is nothing
+                // to project from and the warp below is the honest fallback.
+                final float[] pose = spatialPose();
+                if (pose != null) {
+                    eyes = Manga3DSpatial.buildEyes(page, depth, w, h, pose,
+                            strength, convergence);
+                }
             }
             if (eyes == null) {
                 // No separable subject (or a mask that came out unusable):
@@ -2676,6 +2804,7 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         }
         m3dEyes = eyes;
         mStereoDraw = true;
+        syncSpatialTracking();
         if (eyes[0] != null) {
             Log.i(TAG, "apply3d index=" + index + " eye="
                     + eyes[0].getWidth() + "x" + eyes[0].getHeight()
