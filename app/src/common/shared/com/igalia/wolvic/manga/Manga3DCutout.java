@@ -145,6 +145,11 @@ public final class Manga3DCutout {
         byte[] mask = null;
         boolean matteBased = false;
         if (alpha != null) {
+            // The network's ramp is several pixels wide at this size. Left
+            // alone it is a translucent halo through which the fill shows -
+            // the "double edge". Snap it to the drawn outline first, then
+            // build the mask from the result so fill and composite agree.
+            alpha = refineAlpha(alpha, pixels, outW, outH);
             mask = new byte[n];
             int covered = 0;
             for (int i = 0; i < n; i++) {
@@ -250,14 +255,19 @@ public final class Manga3DCutout {
         final float[] subjectDepth = blur3(blur3(nearFg, outW, outH, 1), outW, outH, 1);
         final int[] background = inpaint(pixels, mask, outW, outH);
 
+        // The fill sits exactly on the convergence plane, so its own parallax
+        // is zero: the scenery does not move at all. Only the subject does.
+        // That is what makes this mode read as a print with something lifted
+        // out of it, and it also keeps the page's line art and lettering
+        // pixel-identical between the eyes wherever the subject is not.
         Bitmap left = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
         Bitmap right = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
         final int[] out = new int[n];
         composeLayers(out, pixels, background, subjectDepth, alpha, outW, outH, 0,
-                strength, convergence, bgLevel);
+                strength, convergence, convergence);
         left.setPixels(out, 0, outW, 0, 0, outW, outH);
         composeLayers(out, pixels, background, subjectDepth, alpha, outW, outH, 1,
-                strength, convergence, bgLevel);
+                strength, convergence, convergence);
         right.setPixels(out, 0, outW, 0, 0, outW, outH);
 
         Log.i(TAG, "cutout " + outW + "x" + outH + " subject=" + subjectCount
@@ -461,7 +471,7 @@ public final class Manga3DCutout {
     }
 
     /**
-     * Turns the binary mask into an alpha channel that follows real colour
+     * Turns a binary mask into an alpha channel that follows real colour
      * edges instead of the depth map's blocky contour.
      *
      * <p>A silhouette thresholded straight from a 518 px depth map is too
@@ -469,37 +479,70 @@ public final class Manga3DCutout {
      * reads as a sticker with pieces missing. A guided filter - the cheapest
      * form of image matting - re-aligns it with the artwork: inside a region of
      * uniform colour the mask is averaged, across a colour edge it is not, so
-     * the boundary snaps onto the drawn outline. A narrow ramp on top (about a
-     * pixel at full size) removes the stair-stepping a binary mask would show.
+     * the boundary snaps onto the drawn outline.
      *
-     * <p>Everything runs at half resolution: the guide is a half-size luma
-     * image, which is enough to follow a drawn line, and it keeps the seven
-     * extra float buffers at a quarter of the cost.
+     * <p>Runs at half resolution: the guide is a half-size luma image, which is
+     * enough to follow a drawn line, and it keeps the seven extra float buffers
+     * at a quarter of the cost.
      */
     private static byte[] buildAlpha(byte[] mask, int[] pixels, int w, int h) {
-        final int sw = Math.max(8, w / 2);
-        final int sh = Math.max(8, h / 2);
+        final byte[] seed = new byte[mask.length];
+        for (int i = 0; i < mask.length; i++) {
+            if (mask[i] != 0) {
+                seed[i] = (byte) 255;
+            }
+        }
+        return guidedAlpha(seed, pixels, w, h, 2);
+    }
+
+    /**
+     * Re-snaps a network matte onto the artwork's own edges.
+     *
+     * <p>RVM runs at 768 on the long side while the composite is up to 1.4 k
+     * pixels wide, so its alpha arrives as a ramp three to five pixels wide.
+     * Composited straight, that ramp is a soft halo around the figure through
+     * which the fill shows - which is the "double edge" the reader reported, and
+     * most of what read as blur. The guided filter pulls the ramp onto the
+     * drawn outline and the smoothstep at the end narrows it to about one
+     * pixel. Half resolution is enough here and four times cheaper: the matte
+     * itself only ever resolved 768 pixels on the long side, so the filter is
+     * already working at the detail limit of its input.
+     */
+    private static byte[] refineAlpha(byte[] soft, int[] pixels, int w, int h) {
+        return guidedAlpha(soft, pixels, w, h, 2);
+    }
+
+    /**
+     * Guided filter of a soft mask with the page's luma as guide, then a
+     * narrow ramp around one half.
+     *
+     * @param seed soft mask, 0 = background, 255 = subject
+     * @param s    working-resolution divisor (1 = full, 2 = half)
+     */
+    private static byte[] guidedAlpha(byte[] seed, int[] pixels, int w, int h, int s) {
+        final int sw = Math.max(8, w / s);
+        final int sh = Math.max(8, h / s);
         final int sn = sw * sh;
         final float[] guide = new float[sn];
         final float[] src = new float[sn];
+        final float seedNorm = 1f / (255f * s * s);
+        final float lumaNorm = 1f / (255f * s * s);
         for (int y = 0; y < sh; y++) {
             for (int x = 0; x < sw; x++) {
                 float luma = 0f;
-                int on = 0;
-                for (int dy = 0; dy < 2; dy++) {
-                    final int yy = Math.min(h - 1, y * 2 + dy);
-                    for (int dx = 0; dx < 2; dx++) {
-                        final int xx = Math.min(w - 1, x * 2 + dx);
+                float acc = 0f;
+                for (int dy = 0; dy < s; dy++) {
+                    final int yy = Math.min(h - 1, y * s + dy);
+                    for (int dx = 0; dx < s; dx++) {
+                        final int xx = Math.min(w - 1, x * s + dx);
                         final int c = pixels[yy * w + xx];
                         luma += 0.299f * ((c >> 16) & 0xFF)
                                 + 0.587f * ((c >> 8) & 0xFF) + 0.114f * (c & 0xFF);
-                        if (mask[yy * w + xx] != 0) {
-                            on++;
-                        }
+                        acc += (seed[yy * w + xx] & 0xFF);
                     }
                 }
-                guide[y * sw + x] = luma / (255f * 4f);
-                src[y * sw + x] = on * 0.25f;
+                guide[y * sw + x] = luma * lumaNorm;
+                src[y * sw + x] = acc * seedNorm;
             }
         }
         final float[] ii = new float[sn];
@@ -525,9 +568,10 @@ public final class Manga3DCutout {
         }
         // Bilinear upsample of the soft mask, then a narrow smoothstep: the
         // ramp lands around one full-resolution pixel.
+        final float inv = 1f / s;
         final byte[] out = new byte[w * h];
         for (int y = 0; y < h; y++) {
-            final float v = y * 0.5f - 0.25f;
+            final float v = (y + 0.5f) * inv - 0.5f;
             int y0 = (int) Math.floor(v);
             float ty = v - y0;
             if (y0 < 0) {
@@ -542,7 +586,7 @@ public final class Manga3DCutout {
             final int r1 = y1 * sw;
             final int row = y * w;
             for (int x = 0; x < w; x++) {
-                final float u = x * 0.5f - 0.25f;
+                final float u = (x + 0.5f) * inv - 0.5f;
                 int x0 = (int) Math.floor(u);
                 float tx = u - x0;
                 if (x0 < 0) {

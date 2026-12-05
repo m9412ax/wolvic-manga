@@ -117,6 +117,7 @@ public final class Manga3DConverter {
         if (near == null) {
             return null;
         }
+        stretchDepth(near);
 
         Bitmap left = composeEye(pixels, near, null, outW, outH, 0, strength, convergence);
         Bitmap right = composeEye(pixels, near, null, outW, outH, 1, strength, convergence);
@@ -400,6 +401,70 @@ public final class Manga3DConverter {
         final int g = (int) (g0 + (g1 - g0) * t + 0.5f);
         final int b = (int) (b0 + (b1 - b0) * t + 0.5f);
         return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    /**
+     * Stretches the page's own depth range onto the full 0..1 scale.
+     *
+     * <p>DA2 is trained on photographs and returns a compressed range for line
+     * art: a typical manga page comes back using the middle third of the
+     * scale, so {@link #BASE_PARALLAX} is only ever applied to a third of its
+     * nominal swing and the warp reads as a gentle nudge. Mapping the 2nd to
+     * the 98th percentile onto 0.04..0.96 spends the whole budget on the depth
+     * the page actually has, which is what separates this mode from the
+     * cut-out: here the scenery recedes and the figure sits inside it, instead
+     * of the figure alone leaving the page.
+     */
+    static void stretchDepth(float[] d) {
+        final int n = d.length;
+        if (n == 0) {
+            return;
+        }
+        final int[] hist = new int[256];
+        for (int i = 0; i < n; i++) {
+            float v = d[i];
+            if (v < 0f) {
+                v = 0f;
+            } else if (v > 1f) {
+                v = 1f;
+            }
+            hist[(int) (v * 255f)]++;
+        }
+        final int loCut = Math.max(1, (int) (n * 0.02f));
+        final int hiCut = Math.max(1, (int) (n * 0.02f));
+        int acc = 0;
+        int loBin = 0;
+        for (int b = 0; b < 256; b++) {
+            acc += hist[b];
+            if (acc >= loCut) {
+                loBin = b;
+                break;
+            }
+        }
+        acc = 0;
+        int hiBin = 255;
+        for (int b = 255; b >= 0; b--) {
+            acc += hist[b];
+            if (acc >= hiCut) {
+                hiBin = b;
+                break;
+            }
+        }
+        if (hiBin - loBin < 8) {
+            return;
+        }
+        final float lo = loBin / 255f;
+        final float hi = hiBin / 255f;
+        final float k = 0.92f / (hi - lo);
+        for (int i = 0; i < n; i++) {
+            float v = 0.04f + (d[i] - lo) * k;
+            if (v < 0f) {
+                v = 0f;
+            } else if (v > 1f) {
+                v = 1f;
+            }
+            d[i] = v;
+        }
     }
 
     /**

@@ -55,13 +55,13 @@ public final class Manga3DMatte {
      * Long side of the network input.
      *
      * <p>The reference runs its shipped RVM on a 320x320 region of interest.
-     * 512 is raised from the 384 tried first: on a full-length figure the feet
-     * are a handful of pixels at 384 and the matte dropped them, so the subject
-     * stood in the air with its feet left in the background. The cost is one
-     * more inference pass worth of time, spent off-screen while the page is
-     * converted ahead of being shown.
+     * 768 is the third value tried: 384 lost the feet of a full-length figure,
+     * 512 recovered them but its ramps were still wide enough that a hair
+     * strand or a blade edge dissolved once the matte was blown up to the
+     * composite size. The cost is one inference pass worth of time, spent
+     * off-screen while the page is converted ahead of being shown.
      */
-    public static final int NET_LONG_SIDE = 512;
+    public static final int NET_LONG_SIDE = 768;
 
     /** ViT-free network, but every level divides by two: keep the size a
      *  multiple of 16 so the four recurrent states line up. */

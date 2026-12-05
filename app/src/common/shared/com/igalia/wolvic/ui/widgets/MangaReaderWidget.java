@@ -2769,7 +2769,18 @@ public class MangaReaderWidget extends UIWidget implements TextureView.SurfaceTe
         if (drawnW < 32f) {
             drawnW = Math.max(1f, getWidth());
         }
-        return Math.max(0.02f, drawnW * 0.5f);
+        // The split pass records this layer at `textureScale` texels per view
+        // pixel (see applyStereoTextureScale), so half a view pixel is only the
+        // right answer when that scale is 1. At the 2x used for stereo, sizing
+        // the eye from view pixels alone handed the compositor a bitmap at half
+        // the texel density it displays - a 2x upscale over the whole panel,
+        // which is most of the softness that was left after the matte fix.
+        float texelsPerView = STEREO_TEXTURE_MULT;
+        WidgetPlacement placement = getPlacement();
+        if (placement != null && placement.textureScale > 0.05f) {
+            texelsPerView = Math.max(STEREO_TEXTURE_MULT, placement.textureScale);
+        }
+        return Math.max(0.02f, drawnW * 0.5f * texelsPerView);
     }
 
     /** Page aspect scaled to {@code basePixelsPerPagePixel}, long side capped
