@@ -149,6 +149,24 @@ public final class Manga3DSpatial {
         return new Bitmap[]{left, right};
     }
 
+    /**
+     * Rasterises the displaced surface for one eye.
+     *
+     * <p>The reference draws this as a mesh: every vertex is moved to where the
+     * current eye sees it, and the triangles between vertices are filled. A
+     * mesh stretches across a depth step, which is the correct geometry - the
+     * page behaves like a sheet. Asking the inverse question per pixel instead
+     * ("which surface point is behind this panel pixel") has no answer at a
+     * depth step, so the fixed-point iteration converges onto the step and one
+     * column gets repeated across the whole run: the same streaks the static
+     * mode had.
+     *
+     * <p>So this walks the surface forward. Each source row computes where its
+     * columns land, and those columns are rasterised left to right with a depth
+     * test, filling the runs a neighbour opened up. The vertical displacement
+     * is taken once per row: over one row of a page it changes by far less than
+     * a pixel, and taking it per pixel would only cost a full 2D rasteriser.
+     */
     private static void compose(int[] dst, int[] pixels, float[] near, int w, int h,
                                 float ex, float ey, float ez, float gain, float conv,
                                 float refZ) {
@@ -157,30 +175,92 @@ public final class Manga3DSpatial {
         final float zScale = Z_RANGE * refZ * gain;
         // An eye behind the surface would invert the projection; keep it in front.
         final float eyeZ = Math.max(0.15f, ez);
-        for (int y = 0; y < h; y++) {
-            final float qy = 0.5f - y * invH;
-            final int row = y * w;
-            for (int x = 0; x < w; x++) {
-                final float qx = x * invW - 0.5f;
-                float u = x * invW;
-                float v = y * invH;
-                for (int it = 0; it < ITERATIONS; it++) {
-                    float z = (nearAt(near, w, h, u, v) - conv) * zScale;
-                    if (z > MAX_NEAR * eyeZ) {
-                        z = MAX_NEAR * eyeZ;
-                    } else if (z < -MAX_FAR * eyeZ) {
-                        z = -MAX_FAR * eyeZ;
-                    }
-                    final float k1 = Math.max(0.2f, 1f - z / refZ);
-                    final float f = (eyeZ - z) / eyeZ;
-                    final float sx = ex + (qx - ex) * f;
-                    final float sy = ey + (qy - ey) * f;
-                    u = sx / k1 + 0.5f;
-                    v = 0.5f - sy / k1;
+        final float[] ox = new float[w];
+        final float[] zz = new float[w];
+        final float[] zbuf = new float[w * h];
+        final boolean[] hit = new boolean[w * h];
+        java.util.Arrays.fill(dst, 0);
+        java.util.Arrays.fill(zbuf, -1e9f);
+
+        for (int sy = 0; sy < h; sy++) {
+            final float qy = 0.5f - sy * invH;
+            final int srcRow = sy * w;
+            // One vertical target per source row, from its middle column.
+            final float zc = clampZ((near[srcRow + (w >> 1)] - conv) * zScale, eyeZ);
+            final float k1c = Math.max(0.2f, 1f - zc / refZ);
+            final float fc = (eyeZ - zc) / eyeZ;
+            final int oy = Math.round((0.5f - (ey + (qy * k1c - ey) * fc)) * (h - 1));
+            if (oy < 0 || oy >= h) {
+                continue;
+            }
+            for (int sx = 0; sx < w; sx++) {
+                final float z = clampZ((near[srcRow + sx] - conv) * zScale, eyeZ);
+                final float k1 = Math.max(0.2f, 1f - z / refZ);
+                final float f = (eyeZ - z) / eyeZ;
+                final float qx = sx * invW - 0.5f;
+                ox[sx] = (ex + (qx * k1 - ex) * f + 0.5f) * (w - 1);
+                zz[sx] = z;
+            }
+            final int row = oy * w;
+            for (int sx = 0; sx < w; sx++) {
+                final int own = Math.round(ox[sx]);
+                splat(dst, hit, zbuf, pixels, srcRow + sx, row, own, zz[sx], w);
+                if (sx + 1 >= w) {
+                    break;
                 }
-                dst[row + x] = sample2D(pixels, w, h, u, v);
+                final float a = ox[sx];
+                final float b = ox[sx + 1];
+                final int lo = (int) Math.ceil(Math.min(a, b));
+                final int hi = (int) Math.floor(Math.max(a, b));
+                for (int o = lo; o <= hi; o++) {
+                    if (o == own) {
+                        continue;
+                    }
+                    final int s = Math.abs(o - a) <= Math.abs(o - b) ? sx : sx + 1;
+                    splat(dst, hit, zbuf, pixels, srcRow + s, row, o, zz[s], w);
+                }
             }
         }
+        // Panel pixels the surface never reached, at the borders where the
+        // reprojection pulled the page inwards. Reuse the nearest covered column
+        // of the same row rather than leaving a black frame.
+        for (int y = 0; y < h; y++) {
+            final int row = y * w;
+            int last = -1;
+            for (int x = 0; x < w; x++) {
+                if (hit[row + x]) {
+                    last = x;
+                } else if (last >= 0) {
+                    dst[row + x] = dst[row + last];
+                }
+            }
+            int next = -1;
+            for (int x = w - 1; x >= 0; x--) {
+                if (hit[row + x]) {
+                    next = x;
+                } else if (next >= 0 && dst[row + x] == 0) {
+                    dst[row + x] = dst[row + next];
+                }
+            }
+        }
+    }
+
+    private static float clampZ(float z, float eyeZ) {
+        if (z > MAX_NEAR * eyeZ) {
+            return MAX_NEAR * eyeZ;
+        }
+        return z < -MAX_FAR * eyeZ ? -MAX_FAR * eyeZ : z;
+    }
+
+    /** Writes one surface point to one panel pixel, unless a nearer one is there. */
+    private static void splat(int[] dst, boolean[] hit, float[] zbuf, int[] pixels,
+                              int src, int row, int o, float z, int w) {
+        if (o < 0 || o >= w || z < zbuf[row + o]) {
+            return;
+        }
+        zbuf[row + o] = z;
+        dst[row + o] = pixels[src];
+        hit[row + o] = true;
     }
 
     /** Separable 3-tap binomial blur, in place. */

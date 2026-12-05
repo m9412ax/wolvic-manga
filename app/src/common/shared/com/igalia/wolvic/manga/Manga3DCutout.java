@@ -783,14 +783,24 @@ public final class Manga3DCutout {
     }
 
     /**
-     * Renders one eye: the subject's own stratified field, the fill as a single
-     * shifted plane, blended by the matte.
+     * Renders one eye by rasterising two layers, the way the reference player
+     * does, instead of inverting the mapping.
      *
-     * <p>The fill is not solved from a depth field. Its whole depth is one
-     * value, so the mapping reduces to a shift and cannot stretch - which is
-     * the property that keeps scenery straight. The subject is solved with the
-     * reference's bisection, so its contour follows its own depth instead of
-     * whatever lies beside it.
+     * <p>The inverse solve was the wrong tool. It asks "which source column
+     * lands on this output column", and at a depth step there is a run of output
+     * columns that no source column reaches: the bisection converges onto the
+     * step and paints that one column across the whole run - the streaks beside
+     * the staff and the fingers. A check for that was added, but it compared the
+     * solved point against the very formula that produced it, so it was true by
+     * construction and never fired.
+     *
+     * <p>Rasterising asks the opposite question - "where does this source column
+     * go" - and answers it exactly. Each layer is walked left to right; every
+     * source column writes the output column it lands on, and the columns a
+     * neighbour's displacement opened up are filled from the nearer source
+     * column. Depth decides who wins a column. The run at a depth step is
+     * therefore covered by the background layer, which is exactly what the
+     * reference's layered fill is for.
      */
     private static void composeLayers(int[] out, int[] pixels, int[] background,
                                       float[] nearFg, float[] nearBg, byte[] alpha,
@@ -798,62 +808,113 @@ public final class Manga3DCutout {
                                       float strength, float convergence) {
         final float side = eye == 0 ? 1f : -1f;
         final float invW = 1f / Math.max(1, outW - 1);
-        final float[] fgRow = new float[outW];
-        final float[] bgRow = new float[outW];
+        final int[] fgPix = new int[outW];
+        final int[] bgPix = new int[outW];
+        final float[] fgA = new float[outW];
+        final float[] z = new float[outW];
+        final float[] ox = new float[outW];
+        final boolean[] hit = new boolean[outW];
 
         for (int y = 0; y < outH; y++) {
             final int row = y * outW;
-            System.arraycopy(nearFg, row, fgRow, 0, outW);
-            System.arraycopy(nearBg, row, bgRow, 0, outW);
+            rasterRow(bgPix, null, background, nearBg, null, row, outW, side,
+                    strength, convergence, invW, ox, z, hit);
+            extendEdges(bgPix, hit, outW);
+            rasterRow(fgPix, fgA, pixels, nearFg, alpha, row, outW, side,
+                    strength, convergence, invW, ox, z, hit);
             for (int x = 0; x < outW; x++) {
-                final float u = x * invW;
-                final float k = strength * Manga3DConverter.edgeEase(u);
+                final float a = fgA[x];
+                out[row + x] = a <= 0.004f ? bgPix[x]
+                        : (a >= 0.996f ? fgPix[x] : lerpColor(bgPix[x], fgPix[x], a));
+            }
+        }
+    }
 
-                final float sFg = Manga3DConverter.solve(fgRow, outW, u, side, k, convergence);
-                // Where does the subject's own point actually land? At a depth
-                // step the mapping has a gap - output columns that no subject
-                // point reaches - and the bisection converges onto the step, so
-                // one source column gets repeated across the whole gap. That is
-                // the streak beside the staff and the fingers. Those columns
-                // belong to the fill, not to the subject.
-                final float landFg = sFg
-                        + side * (Manga3DConverter.nearAt(fgRow, outW, sFg) - convergence) * k;
-                final boolean covered = Math.abs(landFg - u) * outW < 1.5f;
-                // The fill is solved from its own field - the page's depth with
-                // the hole interpolated - so the scenery behind the subject
-                // keeps its shape instead of sliding as one block. Where its own
-                // mapping has a gap, the unsifted column is closer to right than
-                // a repeated one.
-                float sBg = Manga3DConverter.solve(bgRow, outW, u, side, k, convergence);
-                final float landBg = sBg
-                        + side * (Manga3DConverter.nearAt(bgRow, outW, sBg) - convergence) * k;
-                if (Math.abs(landBg - u) * outW >= 1.5f) {
-                    sBg = u;
-                }
-                final int bg = Manga3DConverter.sampleRow(background, row, outW,
-                        sBg * (outW - 1));
-
-                // The matte travels with the subject: sampling it at the
-                // subject's own source column keeps the feathered rim attached
-                // to the outline instead of smearing over the fill.
-                final float sFgCol = sFg * (outW - 1);
-                final int sFgI = (int) sFgCol;
-                final float aT = sFgCol - sFgI;
-                final int a0 = alpha[row + sFgI] & 0xFF;
-                final int a1 = sFgI + 1 < outW ? alpha[row + sFgI + 1] & 0xFF : a0;
-                final float av = covered ? (a0 + (a1 - a0) * aT) / 255f : 0f;
-
-                // Inside the silhouette with less than half a pixel of
-                // parallax, hand the source texel over untouched: lettering and
-                // line art then keep their exact pixels, which is what the
-                // reference's text-protection regions achieve analytically.
-                if (av >= 0.996f && Math.abs(sFgCol - x) < 0.5f) {
-                    out[row + x] = pixels[row + x];
+    /**
+     * Rasterises one row of one layer into {@code dst}.
+     *
+     * @param dstA alpha per output column, or null for a layer that is opaque
+     *             everywhere (the fill)
+     */
+    private static void rasterRow(int[] dst, float[] dstA, int[] src, float[] near,
+                                  byte[] alpha, int row, int w, float side,
+                                  float strength, float conv, float invW,
+                                  float[] ox, float[] z, boolean[] hit) {
+        for (int sx = 0; sx < w; sx++) {
+            final float k = strength * Manga3DConverter.edgeEase(sx * invW);
+            ox[sx] = sx + side * (near[row + sx] - conv) * k * (w - 1);
+        }
+        java.util.Arrays.fill(z, -1f);
+        java.util.Arrays.fill(dst, 0);
+        java.util.Arrays.fill(hit, false);
+        if (dstA != null) {
+            java.util.Arrays.fill(dstA, 0f);
+        }
+        for (int sx = 0; sx < w; sx++) {
+            final int own = Math.round(ox[sx]);
+            splat(dst, dstA, src, alpha, row, sx, own, near[row + sx], w, z, hit);
+            if (sx + 1 >= w) {
+                break;
+            }
+            // Columns this source and the next one opened up between them. In a
+            // stretched region that is the whole gap; at a depth step it is the
+            // run the inverse solve used to fill with a repeated column.
+            final float a = ox[sx];
+            final float b = ox[sx + 1];
+            final int lo = (int) Math.ceil(Math.min(a, b));
+            final int hi = (int) Math.floor(Math.max(a, b));
+            for (int o = lo; o <= hi; o++) {
+                if (o == own) {
                     continue;
                 }
-                final int fg = Manga3DConverter.sampleRow(pixels, row, outW, sFgCol);
-                out[row + x] = av <= 0.004f ? bg
-                        : (av >= 0.996f ? fg : lerpColor(bg, fg, av));
+                final int s = Math.abs(o - a) <= Math.abs(o - b) ? sx : sx + 1;
+                splat(dst, dstA, src, alpha, row, s, o, near[row + s], w, z, hit);
+            }
+        }
+    }
+
+    /**
+     * Writes one source column to one output column, unless a nearer source is
+     * already there. The alpha travels with the source column, so a background
+     * column that lands in the subject's run stays transparent and the fill
+     * shows through - which is what makes the cut an edge rather than a smear.
+     */
+    private static void splat(int[] dst, float[] dstA, int[] src, byte[] alpha,
+                              int row, int sx, int o, float depth, int w,
+                              float[] z, boolean[] hit) {
+        if (o < 0 || o >= w || depth < z[o]) {
+            return;
+        }
+        z[o] = depth;
+        dst[o] = src[row + sx];
+        hit[o] = true;
+        if (dstA != null) {
+            dstA[o] = alpha == null ? 1f : (alpha[row + sx] & 0xFF) / 255f;
+        }
+    }
+
+    /**
+     * Fills the columns no source column reached, from the nearest one that was.
+     *
+     * <p>Only the outermost columns can be missed, where the edge easing has
+     * not yet brought the displacement to zero. Left black they would draw a
+     * frame; stretched from the neighbour they are invisible.
+     */
+    private static void extendEdges(int[] dst, boolean[] hit, int w) {
+        int last = -1;
+        for (int x = 0; x < w; x++) {
+            if (hit[x]) {
+                last = x;
+            } else if (last >= 0) {
+                dst[x] = dst[last];
+            }
+        }
+        int next = -1;
+        for (int x = w - 1; x >= 0; x--) {
+            if (hit[x]) {
+                next = x;
+            } else if (next >= 0 && !hit[x]) {
+                dst[x] = dst[next];
             }
         }
     }
