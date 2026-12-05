@@ -68,6 +68,14 @@ public final class Manga3DConverter {
      */
     private static final float EDGE_EASE = 0.03f;
 
+    /** Half-width of the smooth band around the convergence plane over which
+     *  the foreground gain ramps (see {@link #foregroundGain}). */
+    private static final float FG_BAND = 0.18f;
+
+    /** How much of the requested foreground gain is taken back from the far
+     *  half. Full symmetry would push the background off the screen. */
+    private static final float FG_FAR_LOSS = 0.85f;
+
     private Manga3DConverter() {
     }
 
@@ -122,6 +130,42 @@ public final class Manga3DConverter {
     }
 
     /**
+     * Renders both eyes from an already sampled page and depth field, with the
+     * foreground/background depth split of {@link #foregroundGain}.
+     *
+     * <p>{@link Manga3DCutout} uses this instead of solving a separate field for
+     * the subject: the two modes then differ only in how depth is distributed,
+     * never in where a displacement field begins or ends.
+     *
+     * @param foreground 0 = even depth, 0.45 = subject stands out and the
+     *                   scenery flattens (the reference's default direction)
+     */
+    static Bitmap[] composeEyes(int[] pixels, float[] near, int outW, int outH,
+                                float strength, float convergence, float foreground) {
+        final int n = outW * outH;
+        if (pixels.length < n || near.length < n) {
+            return null;
+        }
+        final int[] dst = new int[n];
+        Bitmap left = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+        if (!composeInto(dst, pixels, near, null, outW, outH, 0,
+                strength, convergence, foreground, null)) {
+            left.recycle();
+            return null;
+        }
+        left.setPixels(dst, 0, outW, 0, 0, outW, outH);
+        Bitmap right = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+        if (!composeInto(dst, pixels, near, null, outW, outH, 1,
+                strength, convergence, foreground, null)) {
+            left.recycle();
+            right.recycle();
+            return null;
+        }
+        right.setPixels(dst, 0, outW, 0, 0, outW, outH);
+        return new Bitmap[]{left, right};
+    }
+
+    /**
      * Renders one eye. Shared with {@link Manga3DCutout}, which hands in a
      * per-layer depth field instead of the raw one.
      *
@@ -155,6 +199,29 @@ public final class Manga3DConverter {
     static boolean composeInto(int[] dst, int[] pixels, float[] near, float[] alpha,
                                int outW, int outH, int eye,
                                float strength, float convergence, float[] stats) {
+        return composeInto(dst, pixels, near, alpha, outW, outH, eye,
+                strength, convergence, 0f, stats);
+    }
+
+    /**
+     * The same pass with a foreground/background depth split.
+     *
+     * <p>{@code foreground} reallocates depth between near and far instead of
+     * moving any layer: the reference player's "3D foreground scale", described
+     * as <em>people and nearby things get more depth and the background
+     * flattens</em>. A subject then separates from its surroundings because its
+     * parallax is larger, not because it was cut out and shifted - which is why
+     * this cannot produce a seam at the silhouette.
+     *
+     * <p>Solving two different displacement fields (one for the cut-out, one
+     * for the fill) was what produced the torn, stretched edges: at the matte
+     * boundary the two fields disagree, and the contour rocks between them by
+     * the difference of their parallax. One field, one mapping, no seam.
+     */
+    static boolean composeInto(int[] dst, int[] pixels, float[] near, float[] alpha,
+                               int outW, int outH, int eye,
+                               float strength, float convergence, float foreground,
+                               float[] stats) {
         final int n = outW * outH;
         if (pixels.length < n || near.length < n) {
             return false;
@@ -166,10 +233,17 @@ public final class Manga3DConverter {
         final float invW = 1f / Math.max(1, outW - 1);
         final float[] nearRow = new float[outW];
         float peak = 0f;
+        final boolean shape = foreground != 0f;
 
         for (int y = 0; y < outH; y++) {
             final int row = y * outW;
             System.arraycopy(near, row, nearRow, 0, outW);
+            if (shape) {
+                for (int i = 0; i < outW; i++) {
+                    final float t = nearRow[i] - conv;
+                    nearRow[i] = conv + t * foregroundGain(t, foreground);
+                }
+            }
             for (int x = 0; x < outW; x++) {
                 final float u = x * invW;
                 final float ease = edgeEase(u);
@@ -198,6 +272,33 @@ public final class Manga3DConverter {
             stats[0] = peak;
         }
         return true;
+    }
+
+    /**
+     * Gain applied to {@code (near - convergence)} to reallocate depth.
+     *
+     * <p>The reference's "3D foreground scale" moves the split one way: near
+     * content gains depth, far content loses it. Positive: a subject stands out
+     * and the scenery flattens. The transition is smoothstepped over
+     * {@link #FG_BAND} either side of the convergence plane, so the gain - and
+     * therefore the displacement - is continuous. A hard split here would put a
+     * visible crease on everything that happens to sit at that depth.
+     */
+    static float foregroundGain(float t, float foreground) {
+        final float w = smoothstep(-FG_BAND, FG_BAND, t);
+        final float far = 1f - foreground * FG_FAR_LOSS;
+        final float nearGain = 1f + foreground;
+        return far + (nearGain - far) * w;
+    }
+
+    private static float smoothstep(float a, float b, float x) {
+        float t = (x - a) / (b - a);
+        if (t < 0f) {
+            t = 0f;
+        } else if (t > 1f) {
+            t = 1f;
+        }
+        return t * t * (3f - 2f * t);
     }
 
     /** 0 at the page border, 1 inside: the parallax is eased to the screen

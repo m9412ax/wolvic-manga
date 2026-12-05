@@ -39,26 +39,19 @@ public final class Manga3DCutout {
     private static final String TAG = "Manga3D";
 
     /**
-     * How far the subject's own depth is lifted towards the viewer.
+     * How much of the subject's own depth is added on top, to bring the whole
+     * figure forward.
      *
-     * <p>This is the whole difference between "a flat sheet floating in front"
-     * and "a body standing out of the page". The first version moved the
-     * cut-out as one rigid block, so every pixel of the subject had the same
-     * parallax and the brain read a card. Here the subject keeps its internal
-     * depth gradient - only the layer as a whole is brought forward:
+     * <p>The subject keeps its gradient - that is what gives it volume - so
+     * this is an offset, not a flattening. 0.30 puts a figure at depth 0.6 on
+     * 0.9 while a hand at 0.85 lands on 1.0, so the silhouette still has 0.1 of
+     * internal range to shape it.
      *
-     * <pre>  near' = LIFT + (1 - LIFT) * near</pre>
-     *
-     * <p>At 0.42 the nearest part of the subject lands on 1.0 while a part at
-     * 0.6 lands on 0.77, so 58 % of the original gradient survives and the
-     * figure still has volume. Because each eye is solved independently from
-     * that volume, the result is a solid object rather than two copies of a
-     * flat one - which is also why it can be pushed this hard without ghosting.
+     * <p>Kept well below the 0.42 tried earlier: the parallax this adds is a
+     * <em>step</em> across the matte, and a large step is exactly what the eye
+     * reads as a torn edge even when the mapping is continuous.
      */
-    private static final float SUBJECT_LIFT = 0.42f;
-
-    /** The background keeps its own gradient; a pale sky must not flatten. */
-    private static final float BACKGROUND_GAIN = 1.00f;
+    private static final float SUBJECT_LIFT = 0.30f;
 
     /** Depth above the background plane that counts as "not background". */
     private static final float MASK_MARGIN = 0.085f;
@@ -232,36 +225,39 @@ public final class Manga3DCutout {
         }
 
         // --- layers ---------------------------------------------------------
-        final int[] background = inpaint(pixels, mask, outW, outH);
-
-        // Two depth fields, one per layer. The subject's gradient is lifted
-        // towards the viewer but not flattened (see SUBJECT_LIFT); the fill
-        // behind it sits at the background plane so the gap it uncovers does
-        // not slide around with the scenery.
+        // The subject keeps its own depth, lifted, so it has volume and stands
+        // forward. The fill behind it gets ONE depth, so that layer can only
+        // translate: every column of it moves by the same amount.
         //
-        // Both fields cross over the matte's own feather instead of over the
-        // binary mask: where the alpha ramps, the two depth fields have to meet
-        // too, or the fill carries the subject's depth for a pixel and the
-        // silhouette rocks between the layers.
+        // That difference is deliberate. An earlier version fed the fill the
+        // real depth map, which stretched it pixel by pixel wherever the scenery
+        // had a gradient - the snow slope, a wall in perspective - and that is
+        // the "edges distorted" the reader saw, together with a second field
+        // disagreeing with the subject's at the matte. A constant depth cannot
+        // stretch by construction.
         final float[] nearFg = new float[n];
-        final float[] nearBg = new float[n];
         for (int i = 0; i < n; i++) {
-            final float d = dep[i];
             final float a = (alpha[i] & 0xFF) / 255f;
-            final float lifted = SUBJECT_LIFT + (1f - SUBJECT_LIFT) * d;
-            nearFg[i] = a > 0f ? lifted * a + d * (1f - a) : d;
-            final float flat = Math.min(1f, bgLevel + (d - bgLevel) * BACKGROUND_GAIN);
-            nearBg[i] = a > 0f ? flat * (1f - a) + bgLevel * a : flat;
+            final float lifted = Math.min(1f, dep[i] + SUBJECT_LIFT);
+            // Cross over the matte's feather: at the rim the two fields have to
+            // meet, or the fill carries the subject's depth for a pixel and the
+            // silhouette rocks between the layers.
+            nearFg[i] = a > 0f ? lifted * a + dep[i] * (1f - a) : dep[i];
         }
+        // A depth backbone quantises to patches; a patch edge inside the
+        // silhouette is a ripple in its parallax. Two binomial passes move the
+        // contour by well under a pixel and remove the ripple.
+        final float[] subjectDepth = blur3(blur3(nearFg, outW, outH, 1), outW, outH, 1);
+        final int[] background = inpaint(pixels, mask, outW, outH);
 
         Bitmap left = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
         Bitmap right = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
         final int[] out = new int[n];
-        composeLayers(out, pixels, background, nearFg, nearBg, alpha, outW, outH, 0,
-                strength, convergence);
+        composeLayers(out, pixels, background, subjectDepth, alpha, outW, outH, 0,
+                strength, convergence, bgLevel);
         left.setPixels(out, 0, outW, 0, 0, outW, outH);
-        composeLayers(out, pixels, background, nearFg, nearBg, alpha, outW, outH, 1,
-                strength, convergence);
+        composeLayers(out, pixels, background, subjectDepth, alpha, outW, outH, 1,
+                strength, convergence, bgLevel);
         right.setPixels(out, 0, outW, 0, 0, outW, outH);
 
         Log.i(TAG, "cutout " + outW + "x" + outH + " subject=" + subjectCount
@@ -603,9 +599,12 @@ public final class Manga3DCutout {
 
     /**
      * Fills the subject region with the background behind it, by interpolating
-     * between the nearest background pixel on each side of every row. The
-     * result only has to survive being revealed by a few pixels of parallax,
-     * and a smooth gradient reads far better there than edge replication.
+     * between the nearest background pixel on each side of every row.
+     *
+     * <p>The fill only has to survive being revealed by a few pixels of
+     * parallax, and a smooth gradient reads far better there than edge
+     * replication - or than the subject's own colours, which would leave a
+     * ghost of the figure in the scenery once it moves aside.
      */
     private static int[] inpaint(int[] pixels, byte[] mask, int w, int h) {
         final int[] out = new int[pixels.length];
@@ -644,44 +643,37 @@ public final class Manga3DCutout {
     }
 
     /**
-     * Renders one eye from the two layers.
+     * Renders one eye: the subject's own stratified field, the fill as a single
+     * shifted plane, blended by the matte.
      *
-     * <p>Each layer is reprojected on its own, with the same inverse solve the
-     * flat path uses ({@link Manga3DConverter#composeInto}). Two separate
-     * solves matter: the subject's mapping and the fill's mapping have
-     * different slopes, so a single shared field would either drag the fill
-     * along with the subject or let the subject's silhouette leak into the
-     * background gradient. Blending afterwards, in the output frame, keeps the
-     * contour exactly where the matte put it.
-     *
-     * <p>This replaces the old rigid whole-layer translate. That version kept
-     * the cut-out pixel-exact, which sounds ideal, but it also removed every
-     * internal depth difference: the subject then had one single parallax and
-     * read as a printed card, no matter how far it floated. Solving the depth
-     * of the subject again - at a lifted level - restores the volume while the
-     * per-eye solve keeps the edges clean.
+     * <p>The fill is not solved from a depth field. Its whole depth is one
+     * value, so the mapping reduces to a shift and cannot stretch - which is
+     * the property that keeps scenery straight. The subject is solved with the
+     * reference's bisection, so its contour follows its own depth instead of
+     * whatever lies beside it.
      */
     private static void composeLayers(int[] out, int[] pixels, int[] background,
-                                      float[] nearFg, float[] nearBg, byte[] alpha,
+                                      float[] nearFg, byte[] alpha,
                                       int outW, int outH, int eye,
-                                      float strength, float convergence) {
+                                      float strength, float convergence,
+                                      float bgDepth) {
         final float side = eye == 0 ? 1f : -1f;
         final float invW = 1f / Math.max(1, outW - 1);
         final float[] fgRow = new float[outW];
-        final float[] bgRow = new float[outW];
 
         for (int y = 0; y < outH; y++) {
             final int row = y * outW;
             System.arraycopy(nearFg, row, fgRow, 0, outW);
-            System.arraycopy(nearBg, row, bgRow, 0, outW);
             for (int x = 0; x < outW; x++) {
                 final float u = x * invW;
                 final float k = strength * Manga3DConverter.edgeEase(u);
 
                 final float sFg = Manga3DConverter.solve(fgRow, outW, u, side, k, convergence);
-                final float sBg = Manga3DConverter.solve(bgRow, outW, u, side, k, convergence);
+                // One depth for the fill: shift, no solve, no stretch.
+                final float sBg = u - side * (bgDepth - convergence) * k;
+                final int bg = Manga3DConverter.sampleRow(background, row, outW,
+                        sBg * (outW - 1));
 
-                final int bg = Manga3DConverter.sampleRow(background, row, outW, sBg * (outW - 1));
                 // The matte travels with the subject: sampling it at the
                 // subject's own source column keeps the feathered rim attached
                 // to the outline instead of smearing over the fill.
@@ -691,10 +683,11 @@ public final class Manga3DCutout {
                 final int a0 = alpha[row + sFgI] & 0xFF;
                 final int a1 = sFgI + 1 < outW ? alpha[row + sFgI + 1] & 0xFF : a0;
                 final float av = (a0 + (a1 - a0) * aT) / 255f;
+
                 // Inside the silhouette with less than half a pixel of
-                // parallax the source texel is handed over as is: a page's
-                // line art and lettering keep their exact pixels, which is what
-                // the reference's text-protection regions achieve analytically.
+                // parallax, hand the source texel over untouched: lettering and
+                // line art then keep their exact pixels, which is what the
+                // reference's text-protection regions achieve analytically.
                 if (av >= 0.996f && Math.abs(sFgCol - x) < 0.5f) {
                     out[row + x] = pixels[row + x];
                     continue;
