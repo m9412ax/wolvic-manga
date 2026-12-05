@@ -40,8 +40,20 @@ public final class Manga3DSpatial {
     /** Average interpupillary distance, metres. */
     private static final float IPD = 0.063f;
 
-    /** Panel widths of depth per unit of near value. */
+    /**
+     * Depth per unit of near value, as a fraction of the calibration distance.
+     *
+     * <p>Relative on purpose. The reader's panel is about two metres wide and
+     * the reader sits a little over half a panel width from it, so a depth
+     * range expressed in panel widths put the nearest part of the page almost
+     * half way to the eye - which is not a picture any more. The reference
+     * expresses the same thing as display_scale.z over reference_eye.z.
+     */
     private static final float Z_RANGE = 0.30f;
+
+    /** The surface may not come closer than this fraction of the eye distance. */
+    private static final float MAX_NEAR = 0.40f;
+    private static final float MAX_FAR = 0.45f;
 
     /** Fixed-point steps, as in the reference's photo path. */
     private static final int ITERATIONS = 4;
@@ -87,6 +99,11 @@ public final class Manga3DSpatial {
         if (near == null) {
             return null;
         }
+        // A mesh stretches across a depth step; a per-pixel solve instead
+        // converges onto the step and repeats one column across the gap. Smooth
+        // the field so the mapping stays continuous and the step becomes the
+        // same stretch a mesh would give.
+        smooth(near, outW, outH, 2);
 
         // Eyes in panel widths, in the panel's frame (x right, y up, z out).
         //
@@ -137,7 +154,7 @@ public final class Manga3DSpatial {
                                 float refZ) {
         final float invW = 1f / Math.max(1, w - 1);
         final float invH = 1f / Math.max(1, h - 1);
-        final float zScale = Z_RANGE * gain;
+        final float zScale = Z_RANGE * refZ * gain;
         // An eye behind the surface would invert the projection; keep it in front.
         final float eyeZ = Math.max(0.15f, ez);
         for (int y = 0; y < h; y++) {
@@ -149,8 +166,10 @@ public final class Manga3DSpatial {
                 float v = y * invH;
                 for (int it = 0; it < ITERATIONS; it++) {
                     float z = (nearAt(near, w, h, u, v) - conv) * zScale;
-                    if (z > eyeZ - 0.05f) {
-                        z = eyeZ - 0.05f;
+                    if (z > MAX_NEAR * eyeZ) {
+                        z = MAX_NEAR * eyeZ;
+                    } else if (z < -MAX_FAR * eyeZ) {
+                        z = -MAX_FAR * eyeZ;
                     }
                     final float k1 = Math.max(0.2f, 1f - z / refZ);
                     final float f = (eyeZ - z) / eyeZ;
@@ -160,6 +179,29 @@ public final class Manga3DSpatial {
                     v = 0.5f - sy / k1;
                 }
                 dst[row + x] = sample2D(pixels, w, h, u, v);
+            }
+        }
+    }
+
+    /** Separable 3-tap binomial blur, in place. */
+    private static void smooth(float[] a, int w, int h, int passes) {
+        final float[] b = new float[a.length];
+        for (int pass = 0; pass < passes; pass++) {
+            for (int y = 0; y < h; y++) {
+                final int row = y * w;
+                for (int x = 0; x < w; x++) {
+                    final int l = row + Math.max(0, x - 1);
+                    final int r = row + Math.min(w - 1, x + 1);
+                    b[row + x] = (a[l] + 2f * a[row + x] + a[r]) * 0.25f;
+                }
+            }
+            for (int y = 0; y < h; y++) {
+                final int row = y * w;
+                final int up = Math.max(0, y - 1) * w;
+                final int down = Math.min(h - 1, y + 1) * w;
+                for (int x = 0; x < w; x++) {
+                    a[row + x] = (b[up + x] + 2f * b[row + x] + b[down + x]) * 0.25f;
+                }
             }
         }
     }

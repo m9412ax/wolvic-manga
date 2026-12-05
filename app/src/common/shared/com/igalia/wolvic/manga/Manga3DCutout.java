@@ -236,7 +236,7 @@ public final class Manga3DCutout {
         // background - that was what made this mode a different effect from the
         // reference's, which only ever reshapes one depth map. What separates
         // the subject here is its own depth, and the layered fill behind it.
-        final float[] subjectDepth = blur3(blur3(dep, outW, outH, 1), outW, outH, 1);
+        final float[] subjectDepth = maskedBlur(dep, mask, outW, outH, 2);
         // The hole has to clear the matte's feather, not just its core: a rim
         // pixel with partial alpha keeps the subject's own colour in the
         // background layer, and since that layer sits at a different parallax
@@ -686,6 +686,33 @@ public final class Manga3DCutout {
     }
 
     /**
+     * Smooths a field using only the pixels the mask selects.
+     *
+     * <p>A plain blur across the silhouette turns the depth step there into a
+     * ramp, and a ramp in the parallax mapping stretches the contour over the
+     * width of the step - the smeared outline. Keeping the step sharp is what
+     * lets the layered fill do its job: the subject's layer has a gap exactly
+     * where the step is, and the fill covers it.
+     */
+    private static float[] maskedBlur(float[] src, byte[] mask, int w, int h, int passes) {
+        final int n = src.length;
+        final float[] sum = new float[n];
+        final float[] cnt = new float[n];
+        for (int i = 0; i < n; i++) {
+            final float m = mask[i] != 0 ? 1f : 0f;
+            sum[i] = src[i] * m;
+            cnt[i] = m;
+        }
+        final float[] bs = blur3(sum, w, h, passes);
+        final float[] bc = blur3(cnt, w, h, passes);
+        final float[] out = new float[n];
+        for (int i = 0; i < n; i++) {
+            out[i] = mask[i] != 0 && bc[i] > 1e-3f ? bs[i] / bc[i] : src[i];
+        }
+        return out;
+    }
+
+    /**
      * The fill's depth: the page's own near map with the hole interpolated
      * across each row, exactly like the colours.
      *
@@ -783,10 +810,26 @@ public final class Manga3DCutout {
                 final float k = strength * Manga3DConverter.edgeEase(u);
 
                 final float sFg = Manga3DConverter.solve(fgRow, outW, u, side, k, convergence);
+                // Where does the subject's own point actually land? At a depth
+                // step the mapping has a gap - output columns that no subject
+                // point reaches - and the bisection converges onto the step, so
+                // one source column gets repeated across the whole gap. That is
+                // the streak beside the staff and the fingers. Those columns
+                // belong to the fill, not to the subject.
+                final float landFg = sFg
+                        + side * (Manga3DConverter.nearAt(fgRow, outW, sFg) - convergence) * k;
+                final boolean covered = Math.abs(landFg - u) * outW < 1.5f;
                 // The fill is solved from its own field - the page's depth with
                 // the hole interpolated - so the scenery behind the subject
-                // keeps its shape instead of sliding as one block.
-                final float sBg = Manga3DConverter.solve(bgRow, outW, u, side, k, convergence);
+                // keeps its shape instead of sliding as one block. Where its own
+                // mapping has a gap, the unsifted column is closer to right than
+                // a repeated one.
+                float sBg = Manga3DConverter.solve(bgRow, outW, u, side, k, convergence);
+                final float landBg = sBg
+                        + side * (Manga3DConverter.nearAt(bgRow, outW, sBg) - convergence) * k;
+                if (Math.abs(landBg - u) * outW >= 1.5f) {
+                    sBg = u;
+                }
                 final int bg = Manga3DConverter.sampleRow(background, row, outW,
                         sBg * (outW - 1));
 
@@ -798,7 +841,7 @@ public final class Manga3DCutout {
                 final float aT = sFgCol - sFgI;
                 final int a0 = alpha[row + sFgI] & 0xFF;
                 final int a1 = sFgI + 1 < outW ? alpha[row + sFgI + 1] & 0xFF : a0;
-                final float av = (a0 + (a1 - a0) * aT) / 255f;
+                final float av = covered ? (a0 + (a1 - a0) * aT) / 255f : 0f;
 
                 // Inside the silhouette with less than half a pixel of
                 // parallax, hand the source texel over untouched: lettering and
