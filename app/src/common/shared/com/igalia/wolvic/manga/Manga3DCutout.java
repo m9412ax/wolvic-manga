@@ -253,7 +253,14 @@ public final class Manga3DCutout {
         // silhouette is a ripple in its parallax. Two binomial passes move the
         // contour by well under a pixel and remove the ripple.
         final float[] subjectDepth = blur3(blur3(nearFg, outW, outH, 1), outW, outH, 1);
-        final int[] background = inpaint(pixels, mask, outW, outH);
+        // The fill has to clear the matte's feather, not just its core. A rim
+        // pixel with partial alpha keeps the subject's own colour in the
+        // background layer, and since that layer sits at a different parallax
+        // the rim then shows up twice - a ghost of the contour right beside the
+        // real one. Growing the hole slightly costs nothing: the strip is
+        // covered by the subject in both eyes except at the very edge.
+        final byte[] fillHole = dilate(mask, outW, outH, 3);
+        final int[] background = inpaint(pixels, fillHole, outW, outH);
 
         // The fill sits exactly on the convergence plane, so its own parallax
         // is zero: the scenery does not move at all. Only the subject does.
@@ -683,7 +690,40 @@ public final class Manga3DCutout {
                 }
             }
         }
+        // Row interpolation leaves horizontal streaks, and a streak is exactly
+        // what the eye reads as a smear once the strip is uncovered. A few
+        // diffusion passes turn them into the soft gradient the strip should
+        // have been: they only touch hole pixels, taking their neighbours'
+        // colours, so the surrounding artwork is untouched.
+        smoothHole(out, mask, w, h, 6);
         return out;
+    }
+
+    /** Averages each hole pixel with its four neighbours, {@code passes} times. */
+    private static void smoothHole(int[] c, byte[] hole, int w, int h, int passes) {
+        final int[] tmp = new int[c.length];
+        for (int p = 0; p < passes; p++) {
+            System.arraycopy(c, 0, tmp, 0, c.length);
+            for (int y = 1; y < h - 1; y++) {
+                final int row = y * w;
+                for (int x = 1; x < w - 1; x++) {
+                    final int i = row + x;
+                    if (hole[i] == 0) {
+                        continue;
+                    }
+                    final int a = tmp[i - w];
+                    final int b = tmp[i + w];
+                    final int l = tmp[i - 1];
+                    final int r = tmp[i + 1];
+                    final int rr = ((a >> 16) & 0xFF) + ((b >> 16) & 0xFF)
+                            + ((l >> 16) & 0xFF) + ((r >> 16) & 0xFF);
+                    final int gg = ((a >> 8) & 0xFF) + ((b >> 8) & 0xFF)
+                            + ((l >> 8) & 0xFF) + ((r >> 8) & 0xFF);
+                    final int bb = (a & 0xFF) + (b & 0xFF) + (l & 0xFF) + (r & 0xFF);
+                    c[i] = 0xFF000000 | ((rr >> 2) << 16) | ((gg >> 2) << 8) | (bb >> 2);
+                }
+            }
+        }
     }
 
     /**
