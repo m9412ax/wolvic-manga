@@ -107,16 +107,15 @@ public final class Manga3DSpatial {
 
         // Eyes in panel widths, in the panel's frame (x right, y up, z out).
         //
-        // Which way the panel faces is not something the pose states, but the
-        // head's forward axis answers it: the viewer looks at the panel, so a
-        // forward pointing along +z means the panel's normal is -z and the eye
-        // distance has to be flipped with it. Getting this wrong projects the
-        // page from behind and collapses it.
+        // The eye distance is the magnitude of the head's z. An earlier version
+        // flipped its sign on the head's forward axis, to guess which way the
+        // panel faced; the logs show that axis crossing zero as the reader
+        // turns, which flipped the projection and tore the picture. The reader
+        // is always in front of the panel, so the distance needs no sign.
         final float inv = 1f / panelW;
-        final float facing = pose[11] > 0f ? -1f : 1f;
         final float hx = pose[0] * inv;
         final float hy = pose[1] * inv;
-        final float hz = pose[2] * inv * facing;
+        final float hz = Math.abs(pose[2]) * inv;
         float rx = pose[3];
         float ry = pose[4];
         float rz = pose[5];
@@ -179,6 +178,7 @@ public final class Manga3DSpatial {
         final float[] zz = new float[w];
         final float[] zbuf = new float[w * h];
         final boolean[] hit = new boolean[w * h];
+        final boolean[] rowHit = new boolean[h];
         java.util.Arrays.fill(dst, 0);
         java.util.Arrays.fill(zbuf, -1e9f);
 
@@ -202,6 +202,7 @@ public final class Manga3DSpatial {
                 zz[sx] = z;
             }
             final int row = oy * w;
+            rowHit[oy] = true;
             for (int sx = 0; sx < w; sx++) {
                 final int own = Math.round(ox[sx]);
                 final int c0 = pixels[srcRow + sx];
@@ -231,6 +232,29 @@ public final class Manga3DSpatial {
                     splat(dst, hit, zbuf, row, o, lerp(c0, c1, t),
                             d0 + (d1 - d0) * t, w);
                 }
+            }
+        }
+        // Rows no source row landed on. A source row maps to exactly one target
+        // row, so wherever the surface stretches vertically a target row is
+        // simply left empty - and empty was black, which is the thin dark line
+        // across the page. Fill it from the nearest row that was reached.
+        int lastRow = -1;
+        for (int y = 0; y < h; y++) {
+            if (rowHit[y]) {
+                lastRow = y;
+            } else if (lastRow >= 0) {
+                System.arraycopy(dst, lastRow * w, dst, y * w, w);
+                java.util.Arrays.fill(hit, y * w, y * w + w, true);
+                rowHit[y] = true;
+            }
+        }
+        int nextRow = -1;
+        for (int y = h - 1; y >= 0; y--) {
+            if (rowHit[y]) {
+                nextRow = y;
+            } else if (nextRow >= 0 && !rowHit[y]) {
+                System.arraycopy(dst, nextRow * w, dst, y * w, w);
+                java.util.Arrays.fill(hit, y * w, y * w + w, true);
             }
         }
         // Panel pixels the surface never reached, at the borders where the

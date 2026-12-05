@@ -61,7 +61,7 @@ public final class Manga3DMatte {
      * composite size. The cost is one inference pass worth of time, spent
      * off-screen while the page is converted ahead of being shown.
      */
-    public static final int NET_LONG_SIDE = 768;
+    public static final int NET_LONG_SIDE = 1024;
 
     /** ViT-free network, but every level divides by two: keep the size a
      *  multiple of 16 so the four recurrent states line up. */
