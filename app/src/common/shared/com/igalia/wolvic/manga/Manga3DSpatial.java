@@ -204,20 +204,32 @@ public final class Manga3DSpatial {
             final int row = oy * w;
             for (int sx = 0; sx < w; sx++) {
                 final int own = Math.round(ox[sx]);
-                splat(dst, hit, zbuf, pixels, srcRow + sx, row, own, zz[sx], w);
+                final int c0 = pixels[srcRow + sx];
+                final float d0 = zz[sx];
+                splat(dst, hit, zbuf, row, own, c0, d0, w);
                 if (sx + 1 >= w) {
                     break;
                 }
-                final float a = ox[sx];
-                final float b = ox[sx + 1];
-                final int lo = (int) Math.ceil(Math.min(a, b));
-                final int hi = (int) Math.floor(Math.max(a, b));
+                final float from = ox[sx];
+                final float span = ox[sx + 1] - from;
+                if (Math.abs(span) < 1e-3f) {
+                    continue;
+                }
+                final int c1 = pixels[srcRow + sx + 1];
+                final float d1 = zz[sx + 1];
+                final int lo = (int) Math.ceil(Math.min(from, from + span));
+                final int hi = (int) Math.floor(Math.max(from, from + span));
                 for (int o = lo; o <= hi; o++) {
                     if (o == own) {
                         continue;
                     }
-                    final int s = Math.abs(o - a) <= Math.abs(o - b) ? sx : sx + 1;
-                    splat(dst, hit, zbuf, pixels, srcRow + s, row, o, zz[s], w);
+                    // Interpolated along the span, the way a mesh triangle is.
+                    // This surface is one sheet, so a depth step stretches it -
+                    // that is the correct geometry, and it has to be a gradient,
+                    // not the nearest column repeated across the run.
+                    final float t = (o - from) / span;
+                    splat(dst, hit, zbuf, row, o, lerp(c0, c1, t),
+                            d0 + (d1 - d0) * t, w);
                 }
             }
         }
@@ -253,13 +265,13 @@ public final class Manga3DSpatial {
     }
 
     /** Writes one surface point to one panel pixel, unless a nearer one is there. */
-    private static void splat(int[] dst, boolean[] hit, float[] zbuf, int[] pixels,
-                              int src, int row, int o, float z, int w) {
+    private static void splat(int[] dst, boolean[] hit, float[] zbuf, int row,
+                              int o, int color, float z, int w) {
         if (o < 0 || o >= w || z < zbuf[row + o]) {
             return;
         }
         zbuf[row + o] = z;
-        dst[row + o] = pixels[src];
+        dst[row + o] = color;
         hit[row + o] = true;
     }
 

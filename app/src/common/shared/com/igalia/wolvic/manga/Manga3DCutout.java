@@ -852,44 +852,55 @@ public final class Manga3DCutout {
         }
         for (int sx = 0; sx < w; sx++) {
             final int own = Math.round(ox[sx]);
-            splat(dst, dstA, src, alpha, row, sx, own, near[row + sx], w, z, hit);
+            final int c0 = src[row + sx];
+            final float a0 = alpha == null ? 1f : (alpha[row + sx] & 0xFF) / 255f;
+            final float d0 = near[row + sx];
+            put(dst, dstA, z, hit, w, own, c0, a0, d0);
             if (sx + 1 >= w) {
                 break;
             }
-            // Columns this source and the next one opened up between them. In a
-            // stretched region that is the whole gap; at a depth step it is the
-            // run the inverse solve used to fill with a repeated column.
-            final float a = ox[sx];
-            final float b = ox[sx + 1];
-            final int lo = (int) Math.ceil(Math.min(a, b));
-            final int hi = (int) Math.floor(Math.max(a, b));
+            final float from = ox[sx];
+            final float span = ox[sx + 1] - from;
+            if (Math.abs(span) < 1e-3f) {
+                continue;
+            }
+            final int c1 = src[row + sx + 1];
+            final float a1 = alpha == null ? 1f : (alpha[row + sx + 1] & 0xFF) / 255f;
+            final float d1 = near[row + sx + 1];
+            // A run between a subject column and a fill column is not stretched.
+            // The two layers are separate surfaces, and that run is exactly what
+            // the fill exists to cover; stretching the subject across it is what
+            // smears a contour into a band.
+            if (alpha != null && (a0 > 0.5f) != (a1 > 0.5f)) {
+                continue;
+            }
+            final int lo = (int) Math.ceil(Math.min(from, from + span));
+            final int hi = (int) Math.floor(Math.max(from, from + span));
             for (int o = lo; o <= hi; o++) {
                 if (o == own) {
                     continue;
                 }
-                final int s = Math.abs(o - a) <= Math.abs(o - b) ? sx : sx + 1;
-                splat(dst, dstA, src, alpha, row, s, o, near[row + s], w, z, hit);
+                // Interpolated along the span, the way a mesh triangle is. Taking
+                // the nearest source column instead repeats one column across the
+                // whole run, which is the streak.
+                final float t = (o - from) / span;
+                put(dst, dstA, z, hit, w, o, lerpColor(c0, c1, t),
+                        a0 + (a1 - a0) * t, d0 + (d1 - d0) * t);
             }
         }
     }
 
-    /**
-     * Writes one source column to one output column, unless a nearer source is
-     * already there. The alpha travels with the source column, so a background
-     * column that lands in the subject's run stays transparent and the fill
-     * shows through - which is what makes the cut an edge rather than a smear.
-     */
-    private static void splat(int[] dst, float[] dstA, int[] src, byte[] alpha,
-                              int row, int sx, int o, float depth, int w,
-                              float[] z, boolean[] hit) {
+    /** Writes one colour to one output column, unless a nearer source is there. */
+    private static void put(int[] dst, float[] dstA, float[] z, boolean[] hit, int w,
+                            int o, int color, float a, float depth) {
         if (o < 0 || o >= w || depth < z[o]) {
             return;
         }
         z[o] = depth;
-        dst[o] = src[row + sx];
+        dst[o] = color;
         hit[o] = true;
         if (dstA != null) {
-            dstA[o] = alpha == null ? 1f : (alpha[row + sx] & 0xFF) / 255f;
+            dstA[o] = a;
         }
     }
 
