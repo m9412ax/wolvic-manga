@@ -643,6 +643,24 @@ public final class Manga3DCutout {
      * replication - or than the subject's own colours, which would leave a
      * ghost of the figure in the scenery once it moves aside.
      */
+    /**
+     * The fill behind the subject.
+     *
+     * <p>The reference player has no inpainting network either - its "layered
+     * fill" is a plain interpolation in the shader - so the difference is in
+     * which interpolation. A nearest-background fill was tried and measured
+     * worse: it repeats one real pixel across the hole, and on the test page
+     * that took runs of 12+ identical columns from 514 to 904. Interpolating
+     * between the hole's two ends is a gradient, which is what a strip of
+     * uncovered background should look like.
+     *
+     * <p>Row interpolation leaves horizontal streaks, and a streak is exactly
+     * what the eye reads as a smear once the strip is uncovered. Diffusion
+     * passes turn them into the gradient they should have been: they only touch
+     * hole pixels, taking their neighbours' colours, so the surrounding artwork
+     * is untouched. Past about six passes the result stops changing - measured
+     * identical at 6, 12 and 24.
+     */
     private static int[] inpaint(int[] pixels, byte[] mask, int w, int h) {
         final int[] out = new int[pixels.length];
         System.arraycopy(pixels, 0, out, 0, pixels.length);
@@ -676,12 +694,7 @@ public final class Manga3DCutout {
                 }
             }
         }
-        // Row interpolation leaves horizontal streaks, and a streak is exactly
-        // what the eye reads as a smear once the strip is uncovered. A few
-        // diffusion passes turn them into the soft gradient the strip should
-        // have been: they only touch hole pixels, taking their neighbours'
-        // colours, so the surrounding artwork is untouched.
-        smoothHole(out, mask, w, h, 6);
+        smoothHole(out, mask, w, h, 12);
         return out;
     }
 

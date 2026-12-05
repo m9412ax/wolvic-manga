@@ -343,11 +343,17 @@ public final class Manga3DConverter {
                 final int s = px[i + w];
                 final int e = px[i + 1];
                 final int wv = px[i - 1];
-                int r = sharpenChannel(c >> 16, n >> 16, s >> 16, e >> 16, wv >> 16,
+                // Masked, not shifted: an opaque pixel has its alpha byte set,
+                // so an arithmetic shift sign-extends and hands the channel a
+                // negative value. That is what turned the edges red and green.
+                int r = sharpenChannel((c >> 16) & 0xFF, (n >> 16) & 0xFF,
+                        (s >> 16) & 0xFF, (e >> 16) & 0xFF, (wv >> 16) & 0xFF,
                         strength, cap);
-                int g = sharpenChannel(c >> 8, n >> 8, s >> 8, e >> 8, wv >> 8,
+                int g = sharpenChannel((c >> 8) & 0xFF, (n >> 8) & 0xFF,
+                        (s >> 8) & 0xFF, (e >> 8) & 0xFF, (wv >> 8) & 0xFF,
                         strength, cap);
-                int b = sharpenChannel(c, n, s, e, wv, strength, cap);
+                int b = sharpenChannel(c & 0xFF, n & 0xFF, s & 0xFF, e & 0xFF,
+                        wv & 0xFF, strength, cap);
                 out[i] = (c & 0xFF000000) | (r << 16) | (g << 8) | b;
             }
         }
