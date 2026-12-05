@@ -2091,7 +2091,9 @@ BrowserWorld::GetHeadPoseInWidget(int32_t aHandle, float* aOut) const {
     return false;
   }
   const vrb::Matrix toLocal = widget->GetTransform().Inverse();
-  const vrb::Matrix head = toLocal.Multiply(m.device->GetHeadTransform());
+  // head in world space, then into the widget's frame: PreMultiply applies the
+  // argument after this matrix.
+  const vrb::Matrix head = m.device->GetHeadTransform().PreMultiply(toLocal);
   const vrb::Vector position = head.MultiplyPosition(vrb::Vector(0.0f, 0.0f, 0.0f));
   const vrb::Vector right = head.MultiplyDirection(vrb::Vector(1.0f, 0.0f, 0.0f));
   const vrb::Vector up = head.MultiplyDirection(vrb::Vector(0.0f, 1.0f, 0.0f));
